@@ -37,6 +37,17 @@ about *how* to teach it, not just *what* to teach.
 - Don't re-teach what I already know. For example, I know Gradle is a build
   tool that manages dependencies; teach only the parts I haven't used.
 
+## Pace
+
+I still need to understand everything that goes in: do not trade that away. Trade
+away the ceremony around it.
+- Interactive pages only when I ask for one. A diagram or plain text otherwise.
+- Batch docs: update DECISIONS.md and docs/questions.md once at the end of a
+  milestone, not a commit per question.
+- Mutation-test the two or three riskiest invariants of a milestone, not
+  everything.
+- One milestone per session. If it overruns, cut its scope rather than extend.
+
 ## How deep to go
 
 Teach only as deep as the next step needs. Split it like this:
