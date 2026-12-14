@@ -454,3 +454,42 @@ modified once written, so it pays per block, with one 4-byte checksum shared
 across roughly 240 entries. The memtable can be lost entirely without
 consequence, so it pays nothing for durability and spends it all on pointers.
 
+
+## 2026-12-14 — Milestone 1.4: the SSTable reader
+
+**Built.** `SsTableReader` (open, validate, binary search the index, read one
+block) and `Lookup`, a sealed result with three cases. 14 tests, 73 in total.
+
+**Chose.**
+- **Positional reads** (`channel.read(buffer, offset)`) over memory-mapping.
+  Mapping is faster for random reads, but Java cannot unmap deterministically,
+  and **on Windows a mapped file cannot be deleted** — which collides head-on
+  with compaction in 1.7, whose job is deleting old SSTables. Also 2 GB per
+  mapping and page faults that make benchmarks lie. Recorded in deferred.md with
+  1.9 as the trigger, so it becomes a measured change rather than a guess.
+- **A three-valued `Lookup`**: Found, Deleted, NotInThisFile. In 1.5 a read walks
+  files newest to oldest and stops at the first answer. If Deleted and
+  NotInThisFile were both null, the search would continue into older files and
+  return data the user deleted. Exactly what tombstones exist to prevent.
+- **Parse the index eagerly at open.** Rows are variable length, so they cannot
+  be binary searched in place; an array of parsed rows can.
+- **Validate before believing.** Magic, then version, then bounds on
+  `indexOffset` and `indexLength`, then bounds on every index row's offset and
+  length. The footer carries no checksum by the earlier decision, and these
+  checks are the other half of that bargain.
+- **lastKey is lazy.** The index holds each block's first key only, so the
+  largest key needs the last block. Computing it at open cost a third read and
+  made a corrupt block anywhere stop the file opening. Now it is read on first
+  use and remembered, and open stays at two reads whatever the file's size.
+
+**Two bugs the tests caught, both mine.**
+- `lastKeyOf` ignored the kind byte, so after a tombstone it read the next
+  entry's kind as a value length and walked off the end of the block. The
+  tombstone test found it immediately, which is the argument for having written
+  that test before the code.
+- The corrupt-block test wrote only 100 keys, which fit in a single block, so the
+  damage landed in the block `open` was reading for lastKey and failed in the
+  wrong place. Now it writes 2,000 keys and damages a block that is not the last.
+
+**Measured.** `aLookupReadsExactlyOneBlock` asserts the milestone's own question:
+one block read per lookup, whatever the file's size, via a counter on the reader.
