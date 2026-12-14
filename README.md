@@ -10,11 +10,16 @@ result.
 production software; it is a learning project with production discipline.
 
 ```
-   Layer 4   Sharding      many Raft groups                      not started
-   Layer 3   Raft          five machines agree on one truth      not started
-   Layer 2   MVCC          readers and writers stop blocking     not started
+   Layer 4   Sharding      many Raft groups                      not planned
+   Layer 3   Raft          five machines agree on one truth      next
+   Layer 2   versioned keys, so a reader sees a frozen snapshot  after the engine
    Layer 1   Storage       survives kill -9                      in progress
 ```
+
+Transactions and the Hermitage isolation suite are deliberately deferred: Raft
+needs a state machine, not MVCC, and the headline result does not depend on them.
+Versioned keys come first anyway, because changing the key encoding later would
+make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
 
 ## What works today
 
