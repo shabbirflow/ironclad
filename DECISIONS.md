@@ -493,3 +493,44 @@ block) and `Lookup`, a sealed result with three cases. 14 tests, 73 in total.
 
 **Measured.** `aLookupReadsExactlyOneBlock` asserts the milestone's own question:
 one block read per lookup, whatever the file's size, via a counter on the reader.
+
+## 2026-12-14 — Re-ordered the plan: versioned keys, then Raft, transactions last
+
+**Changed.** The build plan runs Phase 2 (MVCC, 7 milestones) before Phase 3
+(Raft). The new order is:
+
+```
+1.5 - 1.9    finish the storage engine (size-tiered compaction only)
+2.1, 2.2     versioned key encoding + timestamp oracle
+3.1 - 3.10   Raft
+later/never  2.3 - 2.7 transactions, Hermitage, Phase 4 sharding
+```
+
+**Why Raft moves up.** Raft needs *a* state machine that applies committed
+operations in order, and the Phase 1 engine is one. MVCC is about concurrency
+within a node; Raft is about agreement between nodes. They are orthogonal, and
+the headline result of the whole project — zero linearizability violations under
+injected partitions, verified by Maelstrom — does not depend on MVCC.
+
+**Why 2.1 and 2.2 stay, and stay early.** They are about two sessions, and they
+buy consistent scans: a reader picks a timestamp and sees a frozen view, instead
+of a scan seeing writes that land while it runs. More importantly they change the
+**key encoding**, and changing that after real data exists is a migration that
+makes every SSTable unreadable. Same lesson as the kind byte and the varint
+direction: formats are free before data exists and expensive after. Doing them
+before Raft means the decision is never forced later.
+
+**What we give up by deferring 2.3 - 2.7.** Multi-key atomic commits,
+read-your-own-writes inside a transaction, conflict detection, and the Hermitage
+isolation suite. That also removes one of the three things the build plan names
+as proof the project was not copied from a tutorial. Accepted: what remains is a
+replicated, crash-safe, linearizable key-value store, which is the core of what
+etcd provides, and the bullet that carries the most weight.
+
+**Honest naming.** Without transactions this is a key-value store, not a
+transactional database. Claims should say so.
+
+**Also agreed, on pace.** Interactive pages only on request, docs batched to the
+end of a milestone, mutation tests on the riskiest invariants rather than
+everything, one milestone per session with scope cut rather than time extended.
+Understanding is not what gets traded away; the ceremony around it is.
