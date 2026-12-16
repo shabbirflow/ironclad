@@ -1,6 +1,6 @@
 package io.github.shabbirflow.ironclad.wal;
 
-import io.github.shabbirflow.ironclad.storage.SkipList;
+import io.github.shabbirflow.ironclad.storage.Memtable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -28,7 +28,7 @@ public final class WalReader {
     private WalReader() {
     }
 
-    public static RecoveryResult replay(Path path, SkipList memtable) throws IOException {
+    public static RecoveryResult replay(Path path, Memtable memtable) throws IOException {
         return replay(path, memtable, DEFAULT_CHUNK_BYTES);
     }
 
@@ -37,7 +37,7 @@ public final class WalReader {
      * force records to land across a boundary. That path is the one with the
      * subtle bug in it, so it needs to be the easy path to test.
      */
-    public static RecoveryResult replay(Path path, SkipList memtable, int chunkBytes) throws IOException {
+    public static RecoveryResult replay(Path path, Memtable memtable, int chunkBytes) throws IOException {
         if (!Files.exists(path)) {
             return new RecoveryResult(0, 0, RecoveryResult.StopReason.NO_LOG, "no log file");
         }
@@ -125,10 +125,19 @@ public final class WalReader {
         }
     }
 
-    private static void apply(WalRecord record, SkipList memtable) {
+    /**
+     * Bugs live here, and this is the subtlest line in the milestone. A replayed
+     * delete must store a TOMBSTONE, never physically remove the key. Removing it
+     * leaves the memtable silent about the key, so the next read falls through to
+     * an older SSTable that still holds the original value — and a key you deleted
+     * before the crash comes back to life after it.
+     *
+     * Memtable.delete is the only delete in the write path for exactly this reason.
+     */
+    private static void apply(WalRecord record, Memtable memtable) {
         switch (record) {
             case WalRecord.Put put -> memtable.put(put.key(), put.value());
-            case WalRecord.Delete delete -> memtable.remove(delete.key());
+            case WalRecord.Delete delete -> memtable.delete(delete.key());
         }
     }
 

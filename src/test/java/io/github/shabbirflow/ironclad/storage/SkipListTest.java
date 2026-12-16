@@ -35,7 +35,7 @@ class SkipListTest {
     /** Catches: a stored key that cannot be found again. The simplest thing that could break. */
     @Test
     void storesAndFindsAValue() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         list.put(b("k"), b("v"));
 
         assertThat(s(list.get(b("k")))).isEqualTo("v");
@@ -45,7 +45,7 @@ class SkipListTest {
     /** Catches: a missing key returning something, or throwing. */
     @Test
     void missingKeyIsNull() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         list.put(b("a"), b("1"));
 
         assertThat(list.get(b("zzz"))).isNull();
@@ -55,7 +55,7 @@ class SkipListTest {
     /** Catches: a second put inserting a duplicate node instead of replacing the value. */
     @Test
     void secondPutOverwritesTheValueAndDoesNotGrow() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         list.put(b("k"), b("old"));
         list.put(b("k"), b("new"));
 
@@ -66,7 +66,7 @@ class SkipListTest {
     /** Catches: iteration in insertion order instead of key order, which would break every flush. */
     @Test
     void iteratesInKeyOrderWhateverTheInsertionOrder() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         for (String key : List.of("queen", "ace", "jack", "king", "ten")) {
             list.put(b(key), b(key.substring(0, 1)));
         }
@@ -84,7 +84,7 @@ class SkipListTest {
      */
     @Test
     void ordersBytesAsUnsignedValues() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         byte[] low = {0x01};
         byte[] high = {(byte) 0x80};      // 128 unsigned, -128 signed
         list.put(high, b("high"));
@@ -97,17 +97,6 @@ class SkipListTest {
         assertThat(keys.get(1)).isEqualTo(high);
     }
 
-    /** Catches: byte accounting drifting, which would make flush timing a lottery. */
-    @Test
-    void tracksBytesOfKeysAndValues() {
-        SkipList list = new SkipList();
-        long empty = list.sizeInBytes();
-
-        list.put(b("key"), b("value"));          // 3 + 5 bytes of payload
-
-        assertThat(list.sizeInBytes()).isEqualTo(empty + 8 + SkipList.ENTRY_OVERHEAD_BYTES);
-    }
-
     /**
      * Catches: anything the small tests miss. Thousands of random puts and gets
      * against the oracle, with a fixed seed so a failure is reproducible.
@@ -115,7 +104,7 @@ class SkipListTest {
     @Test
     void agreesWithTreeMapOnRandomOperations() {
         Random random = new Random(20261005L);
-        SkipList list = new SkipList(new Random(7L));
+        SkipList<byte[]> list = new SkipList<>(new Random(7L));
         TreeMap<String, String> oracle = new TreeMap<>();
 
         for (int i = 0; i < 20_000; i++) {
@@ -145,7 +134,7 @@ class SkipListTest {
     /** Catches: keys sharing a prefix colliding, or a wrong length comparison. */
     @Test
     void shorterKeySortsBeforeItsOwnPrefixExtension() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         for (String key : List.of("user", "user:1", "user:10", "user:2", "us")) {
             list.put(b(key), b("x"));
         }
@@ -160,7 +149,7 @@ class SkipListTest {
     @Test
     void matchesTreeMapOrderingForByteArrayKeys() {
         TreeMap<byte[], String> oracle = new TreeMap<>(Arrays::compareUnsigned);
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         for (int i = 0; i < 200; i++) {
             byte[] key = {(byte) (i * 37 % 256)};
             oracle.put(key, "v" + i);
@@ -178,13 +167,13 @@ class SkipListTest {
     /** Catches: a plain for-each loop missing entries, or visiting them out of order. */
     @Test
     void worksInAPlainForEachLoop() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         for (String key : List.of("delta", "alpha", "charlie", "bravo")) {
             list.put(b(key), b(key.toUpperCase()));
         }
 
         List<String> seen = new ArrayList<>();
-        for (SkipList.Entry entry : list) {          // no lambda in sight
+        for (SkipList.Entry<byte[]> entry : list) {          // no lambda in sight
             seen.add(s(entry.key()) + "=" + s(entry.value()));
         }
 
@@ -194,7 +183,7 @@ class SkipListTest {
     /** Catches: an iterator that runs off the end quietly instead of saying so. */
     @Test
     void iteratorOnAnEmptyListHasNothing() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
 
         assertThat(list.iterator().hasNext()).isFalse();
         assertThatExceptionOfType(NoSuchElementException.class)
@@ -204,12 +193,12 @@ class SkipListTest {
     /** Catches: a delete that leaves the key findable, or breaks the lane-0 chain. */
     @Test
     void removeUnlinksTheKey() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         for (String key : List.of("a", "b", "c")) {
             list.put(b(key), b(key));
         }
 
-        assertThat(list.remove(b("b"))).isTrue();
+        assertThat(list.remove(b("b"))).isNotNull();
         assertThat(list.get(b("b"))).isNull();
         assertThat(list.size()).isEqualTo(2);
 
@@ -221,25 +210,24 @@ class SkipListTest {
     /** Catches: removing something absent reporting success, or corrupting the list. */
     @Test
     void removingAMissingKeyChangesNothing() {
-        SkipList list = new SkipList();
+        SkipList<byte[]> list = new SkipList<>();
         list.put(b("a"), b("1"));
-        long bytesBefore = list.sizeInBytes();
 
-        assertThat(list.remove(b("nope"))).isFalse();
+        assertThat(list.remove(b("nope"))).isNull();
         assertThat(list.size()).isEqualTo(1);
-        assertThat(list.sizeInBytes()).isEqualTo(bytesBefore);
+        assertThat(s(list.get(b("a")))).isEqualTo("1");
     }
 
     /** Catches: a removed node's tower left dangling, so the key cannot be re-inserted. */
     @Test
     void keyCanBeReinsertedAfterRemoval() {
-        SkipList list = new SkipList(new Random(99L));
+        SkipList<byte[]> list = new SkipList<>(new Random(99L));
         for (int i = 0; i < 200; i++) {
             list.put(b("k" + i), b("v" + i));
         }
 
         for (int i = 0; i < 200; i += 2) {
-            assertThat(list.remove(b("k" + i))).isTrue();
+            assertThat(list.remove(b("k" + i))).isNotNull();
         }
         for (int i = 0; i < 200; i += 2) {
             list.put(b("k" + i), b("again" + i));
@@ -250,17 +238,6 @@ class SkipListTest {
         assertThat(s(list.get(b("k1")))).isEqualTo("v1");
     }
 
-    /** Catches: bytes not returned on removal, so the memtable would flush too early forever. */
-    @Test
-    void removeGivesBackTheBytes() {
-        SkipList list = new SkipList();
-        long empty = list.sizeInBytes();
-        list.put(b("key"), b("value"));
-        list.remove(b("key"));
-
-        assertThat(list.sizeInBytes()).isEqualTo(empty);
-    }
-
     /**
      * Catches: anything the small tests miss, now with deletes in the mix. The
      * seeds make any failure replayable.
@@ -268,7 +245,7 @@ class SkipListTest {
     @Test
     void agreesWithTreeMapOnRandomPutsGetsAndRemoves() {
         Random ops = new Random(31337L);
-        SkipList list = new SkipList(new Random(11L));
+        SkipList<byte[]> list = new SkipList<>(new Random(11L));
         TreeMap<String, String> oracle = new TreeMap<>();
 
         for (int i = 0; i < 30_000; i++) {
@@ -278,7 +255,7 @@ class SkipListTest {
                     byte[] actual = list.get(b(key));
                     assertThat(actual == null ? null : s(actual)).isEqualTo(oracle.get(key));
                 }
-                case 1 -> assertThat(list.remove(b(key))).isEqualTo(oracle.remove(key) != null);
+                case 1 -> assertThat(list.remove(b(key)) != null).isEqualTo(oracle.remove(key) != null);
                 default -> {
                     String value = "v" + i;
                     list.put(b(key), b(value));

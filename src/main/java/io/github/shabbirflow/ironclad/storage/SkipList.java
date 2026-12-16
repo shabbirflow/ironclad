@@ -6,8 +6,13 @@ import java.util.NoSuchElementException;
 import java.util.Random;
 
 /**
- * IN ONE LINE: a sorted map from byte[] keys to byte[] values, built from linked
- * lists and coin flips, which is what the memtable will be made of.
+ * IN ONE LINE: a sorted map from byte[] keys to values of any type, built from
+ * linked lists and coin flips, which is what the memtable is made of.
+ *
+ * Generic in the value, not the key: keys are bytes because the on-disk format
+ * says so, values are whatever the layer above needs. The memtable instantiates
+ * it as SkipList&lt;StoredValue&gt; so a key can carry a tombstone; milestone 2.1
+ * will want a list of versions in the same slot.
  *
  * Single-threaded for now, deliberately: a wrong answer here should have exactly
  * one possible cause. Concurrency is its own milestone, with these tests and the
@@ -16,7 +21,7 @@ import java.util.Random;
  * Invariant: walking lane 0 from the head visits every live key exactly once, in
  * ascending unsigned byte order.
  */
-public final class SkipList implements Iterable<SkipList.Entry> {
+public final class SkipList<V> implements Iterable<SkipList.Entry<V>> {
 
     /**
      * A node reaching every lane would need 12 pointers; at p = 1/2 that supports
@@ -29,38 +34,40 @@ public final class SkipList implements Iterable<SkipList.Entry> {
     private static final double PROMOTE = 0.5;
 
     /**
-     * Rough per-entry cost beyond the key and value bytes: object header, the key
-     * and value array headers, and the pointer tower. An estimate on purpose; the
-     * flush threshold only needs to be roughly right, and measuring exactly would
-     * cost more than it is worth.
-     */
-    public static final int ENTRY_OVERHEAD_BYTES = 64;
-
-    /**
      * One entry, handed to callers during iteration. A record, so nobody can
      * reach in and mutate the list through it.
      */
-    public record Entry(byte[] key, byte[] value) {}
+    public record Entry<V>(byte[] key, V value) {}
 
-    private static final class Node {
+    private static final class Node<V> {
         final byte[] key;
-        byte[] value;             // replaced in place when a key is put again
-        final Node[] next;        // one slot per lane this node reaches
+        V value;                  // replaced in place when a key is put again
+        final Node<V>[] next;     // one slot per lane this node reaches
 
-        Node(byte[] key, byte[] value, int height) {
+        /**
+         * The cast is the standard generic-array dance. `new Node&lt;V&gt;[height]`
+         * does not compile: generics are erased at runtime while arrays check
+         * element types at runtime, so a genuinely typed array of a type that no
+         * longer exists is impossible. Make a raw array, assert its type.
+         *
+         * Safe here, and only here, because the array never leaves this class and
+         * nothing but a Node&lt;V&gt; is ever stored in it. ArrayList has the same
+         * line for the same reason.
+         */
+        @SuppressWarnings("unchecked")
+        Node(byte[] key, V value, int height) {
             this.key = key;
             this.value = value;
-            this.next = new Node[height];
+            this.next = (Node<V>[]) new Node[height];
         }
     }
 
     /** Sentinel standing left of every key, with a pointer in every lane. */
-    private final Node head = new Node(null, null, MAX_HEIGHT);
+    private final Node<V> head = new Node<>(null, null, MAX_HEIGHT);
 
     private final Random random;
     private int height = 1;       // tallest tower currently in use
     private int size;
-    private long sizeInBytes;
 
     public SkipList() {
         this(new Random());
@@ -73,10 +80,6 @@ public final class SkipList implements Iterable<SkipList.Entry> {
 
     public int size() {
         return size;
-    }
-
-    public long sizeInBytes() {
-        return sizeInBytes;
     }
 
     /**
@@ -110,11 +113,12 @@ public final class SkipList implements Iterable<SkipList.Entry> {
      * Dropping a lane does not move sideways: it follows a lower pointer of the
      * node we are already standing on.
      */
-    private Node[] findPredecessors(byte[] key) {
+    @SuppressWarnings("unchecked")
+    private Node<V>[] findPredecessors(byte[] key) {
         // One array allocated per call, in the hot path. Known cost: milestone 1.9
         // can reuse a scratch array once there are numbers to justify it.
-        Node[] predecessors = new Node[MAX_HEIGHT];
-        Node current = head;
+        Node<V>[] predecessors = (Node<V>[]) new Node[MAX_HEIGHT];
+        Node<V> current = head;
         for (int lane = height - 1; lane >= 0; lane--) {
             while (current.next[lane] != null && compare(current.next[lane].key, key) < 0) {
                 current = current.next[lane];
@@ -127,9 +131,9 @@ public final class SkipList implements Iterable<SkipList.Entry> {
         return predecessors;
     }
 
-    /** The value for this key, or null when it is not here. */
-    public byte[] get(byte[] key) {
-        Node current = head;
+    /** The value for this key, or null when the key is not in the list. */
+    public V get(byte[] key) {
+        Node<V> current = head;
         for (int lane = height - 1; lane >= 0; lane--) {
             while (current.next[lane] != null && compare(current.next[lane].key, key) < 0) {
                 current = current.next[lane];
@@ -137,19 +141,26 @@ public final class SkipList implements Iterable<SkipList.Entry> {
         }
         // current is now the last node before the key; the key itself, if present,
         // is the very next node in lane 0.
-        Node candidate = current.next[0];
+        Node<V> candidate = current.next[0];
         return candidate != null && compare(candidate.key, key) == 0 ? candidate.value : null;
     }
 
-    /** Inserts the key, or replaces its value if it is already here. */
-    public void put(byte[] key, byte[] value) {
-        Node[] predecessors = findPredecessors(key);
-        Node existing = predecessors[0].next[0];
+    /**
+     * Inserts the key, or replaces its value if it is already here. Returns the
+     * value that was there before, or null if the key is new.
+     *
+     * The return value is not decoration: Memtable keeps a running byte total and
+     * cannot know whether to add a whole entry or only the difference in value
+     * sizes without being told what it displaced.
+     */
+    public V put(byte[] key, V value) {
+        Node<V>[] predecessors = findPredecessors(key);
+        Node<V> existing = predecessors[0].next[0];
 
         if (existing != null && compare(existing.key, key) == 0) {
-            sizeInBytes += value.length - existing.value.length;
+            V previous = existing.value;
             existing.value = value;
-            return;
+            return previous;
         }
 
         int newHeight = randomHeight();
@@ -157,34 +168,35 @@ public final class SkipList implements Iterable<SkipList.Entry> {
             height = newHeight;             // the head already has pointers up here
         }
 
-        Node node = new Node(key, value, newHeight);
+        Node<V> node = new Node<>(key, value, newHeight);
         for (int lane = 0; lane < newHeight; lane++) {
             node.next[lane] = predecessors[lane].next[lane];
             predecessors[lane].next[lane] = node;
         }
 
         size++;
-        sizeInBytes += key.length + value.length + ENTRY_OVERHEAD_BYTES;
+        return null;
     }
 
     /**
-     * Unlinks the key, returning true if it was here.
+     * Unlinks the key, returning the value it held, or null if it was not here.
      *
      * Physical removal, not a tombstone: this class is a sorted map and knows
-     * nothing about shadowing values in older files. The engine writes tombstones
-     * at the layer above, in milestone 1.5, because a delete has to hide values
-     * that already reached disk.
+     * nothing about shadowing values in older files. The engine deletes by
+     * putting a tombstone instead, because a delete has to hide values that
+     * already reached disk. Nothing in the write path calls this; it stays
+     * because compaction in milestone 1.7 drops entries for real.
      *
      * Bugs live here. The node must be unlinked from every lane it reaches and no
      * further: predecessors[lane].next[lane] is the target only for lanes the
      * target actually occupies, which is why the loop bounds are the target's own
      * height rather than the list's.
      */
-    public boolean remove(byte[] key) {
-        Node[] predecessors = findPredecessors(key);
-        Node target = predecessors[0].next[0];
+    public V remove(byte[] key) {
+        Node<V>[] predecessors = findPredecessors(key);
+        Node<V> target = predecessors[0].next[0];
         if (target == null || compare(target.key, key) != 0) {
-            return false;
+            return null;
         }
 
         for (int lane = 0; lane < target.next.length; lane++) {
@@ -198,26 +210,26 @@ public final class SkipList implements Iterable<SkipList.Entry> {
         }
 
         size--;
-        sizeInBytes -= key.length + target.value.length + ENTRY_OVERHEAD_BYTES;
-        return true;
+        return target.value;
     }
 
     /** Receives a key and value without an object being created to hold them. */
-    public interface EntryVisitor {
-        void visit(byte[] key, byte[] value);
+    public interface EntryVisitor<V> {
+        void visit(byte[] key, V value);
     }
 
     /**
      * The same ordered walk as the iterator, but nothing is allocated per entry:
-     * the lambda is created once, and the key and value arrays are passed
-     * straight through.
+     * the lambda is created once, and the key and value are passed straight
+     * through.
      *
      * Exists because a flush walks every entry, and allocating a wrapper per
      * entry turns a flush into garbage-collector work. The iterator stays for
-     * callers that want a plain loop.
+     * callers that want a plain loop, or that need to throw a checked exception
+     * from the body — which a lambda cannot.
      */
-    public void visitAll(EntryVisitor visitor) {
-        for (Node node = head.next[0]; node != null; node = node.next[0]) {
+    public void visitAll(EntryVisitor<V> visitor) {
+        for (Node<V> node = head.next[0]; node != null; node = node.next[0]) {
             visitor.visit(node.key, node.value);
         }
     }
@@ -231,9 +243,9 @@ public final class SkipList implements Iterable<SkipList.Entry> {
      * milestone 1.8 needs a real Iterator anyway to merge several of these.
      */
     @Override
-    public Iterator<Entry> iterator() {
+    public Iterator<Entry<V>> iterator() {
         return new Iterator<>() {
-            private Node next = head.next[0];
+            private Node<V> next = head.next[0];
 
             @Override
             public boolean hasNext() {
@@ -241,11 +253,11 @@ public final class SkipList implements Iterable<SkipList.Entry> {
             }
 
             @Override
-            public Entry next() {
+            public Entry<V> next() {
                 if (next == null) {
                     throw new NoSuchElementException();
                 }
-                Entry entry = new Entry(next.key, next.value);
+                Entry<V> entry = new Entry<>(next.key, next.value);
                 next = next.next[0];
                 return entry;
             }
