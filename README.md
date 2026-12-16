@@ -23,6 +23,12 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
 
 ## What works today
 
+- **The engine** — `put`, `get` and `delete` over the log, the memtable and a
+  stack of immutable files. A read checks the memtable, then the files newest to
+  oldest, and **a tombstone stops the search**, so a deleted key reads as absent
+  while older files still physically hold its value. A flush publishes a new file
+  by atomic rename and only then drops the log, because replaying records that are
+  already in a file changes no answer while losing them changes everything.
 - **Skip-list memtable** — written by hand rather than using
   `ConcurrentSkipListMap`, then benchmarked against it with JMH. It loses, and
   [DECISIONS.md](DECISIONS.md) explains why: our node holds its tower in a
@@ -40,7 +46,7 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-59 tests, run on every push. Several of them have been
+96 tests, run on every push. Several of them have been
 [mutation-checked](DECISIONS.md) by deliberately breaking the code to confirm the
 tests notice.
 
@@ -72,10 +78,26 @@ footer:   [ indexOffset : 8 ][ indexLength : 4 ][ entryCount : 8 ][ version : 4 
 A lookup reads the last 32 bytes, then the index, then **one block**. Two small
 reads to open a file of any size, and one read per key after that.
 
+## The read path
+
+```
+get("user:42")
+  memtable           Value -> return it | Tombstone -> absent | not here -> keep going
+  sstable-000007     newest file
+  sstable-000006       Found         -> return it
+  sstable-000005       Deleted       -> absent.  STOP: do not read older files
+  sstable-000001       NotInThisFile -> keep going
+                     out of files    -> absent
+```
+
+Deletes work by shadowing, not by erasure: the old value is still on the disk and
+is simply unreachable. That is forced by the format — an SSTable is immutable, so
+a delete has nowhere to go but a newer file.
+
 ## Running it
 
 ```bash
-./gradlew test          # 59 tests
+./gradlew test          # 96 tests
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
 ```

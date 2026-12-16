@@ -534,3 +534,119 @@ transactional database. Claims should say so.
 end of a milestone, mutation tests on the riskiest invariants rather than
 everything, one milestone per session with scope cut rather than time extended.
 Understanding is not what gets traded away; the ceremony around it is.
+
+---
+
+## Milestone 1.5 — the engine: put, get, delete over log + memtable + files
+
+**What we built.** `Engine`, the first thing in this repo that is a database
+rather than a part of one. `put`, `get`, `delete`, a flush when the memtable
+passes a byte threshold, and recovery on open. Plus `Memtable` and `StoredValue`,
+and `SkipList` became generic in its value type.
+
+**The invariant.** A read returns the newest version of a key — memtable first,
+then SSTables newest to oldest — and a tombstone **stops** the search, so a
+deleted key reads as absent even while older files still physically hold its
+value.
+
+### Decision 1: an explicit two-case value, not a sentinel
+
+A memtable slot holds either a value or a tombstone. Rejected: a reserved byte
+array (say, zero-length) meaning "deleted". Every bit pattern is a legal value, so
+any sentinel is a value some user cannot store; and `null` already means "this key
+is not in the memtable", which is a different answer that sends the read in the
+opposite direction.
+
+Chosen: `sealed interface StoredValue { Value(byte[]), Tombstone }`. The
+compiler then checks every switch over it, which is how `SsTableWriter.flush`
+cannot forget to write tombstones and `Engine.get` cannot forget to stop at one.
+
+**Cost:** `SkipList` could no longer hard-code `byte[]` values, so it became
+`SkipList<V>`. That also pushed byte accounting up into `Memtable`, where it
+belongs — a sorted map has no business knowing what a flush threshold is.
+
+**Java learned:** you cannot create an array of a generic type. Erasure removes
+`<V>` at runtime; arrays check element types at runtime. `(Node<V>[]) new
+Node[height]` with a suppressed warning is what `ArrayList` itself does.
+
+### Decision 2: trim the log on flush
+
+Chosen: after a flush, delete the log and start a new one. Rejected for now:
+segmented logs (`wal-000001.log`, …) deleted individually.
+
+**The ordering is the whole decision:**
+
+```
+1. write the SSTable to sstable-00000N.sst.tmp   (fsync, magic last)
+2. rename it to sstable-00000N.sst               (atomic publish)
+3. open a reader on it
+4. delete the log, open a new one
+5. fresh memtable
+```
+
+A crash between 1 and 4 leaves a log whose records are **already** in the
+published file. Recovery replays them, they end up in a newer file later, and no
+read changes: re-putting a value yields the same value, re-putting a tombstone
+yields the same absence. **Replay is idempotent, so overlap is free.** Reverse the
+order — log deleted, then a crash before the fsync — and the records exist
+nowhere. Overlap is free; gaps are fatal.
+
+**Not test-pinned, and said plainly:** no test here can crash between steps 1 and
+4. `aCrashBetweenPublishingAndTrimmingReplaysWithoutHarm` reconstructs the state
+such a crash would leave and proves recovery handles it, which is the reachable
+half. The *ordering itself* rests on the argument above, not on a red bar. Pinning
+it needs a fault-injection hook, which belongs with the torture tests in 1.9.
+
+### Decision 3: publish by atomic rename
+
+A table is written under `.tmp` and renamed. A rename within one directory is
+atomic: the directory entry exists complete or not at all, so a reader can never
+open a half-written table. `open()` deletes any `.tmp` it finds, since nothing
+referenced those bytes and the records are still in the log.
+
+The directory is fsynced after the rename, because the file's bytes and the
+directory entry naming them are separate writes. On Windows that call fails —
+Java cannot open a directory as a channel — and we swallow it. **Durability on
+Windows is therefore weaker than on Linux by exactly that gap.** Recorded in
+docs/deferred.md, not pretended away.
+
+### Decision 4: close() does not flush
+
+So that a clean shutdown and a `kill -9` take the identical path. Flushing on
+close would mean the recovery path only ever runs after accidents.
+
+### The byte estimate, corrected
+
+`ENTRY_OVERHEAD_BYTES` was 64 in `SkipList`. That was an underestimate before the
+`StoredValue` wrapper existed and is worse after it. Recomputed, with compressed
+oops: node 24, key array header 16, value array header 16, pointer tower ~24,
+wrapper 16, padding slop ~16 → **112**, and charged to tombstones too even though
+they carry no value array. Deliberately rounded up: overestimating flushes
+slightly early, underestimating overruns the heap. Still an estimate; the
+threshold only has to be roughly right.
+
+### Mutation testing
+
+Three mutations, all caught:
+
+| mutation | caught by |
+| --- | --- |
+| `Lookup.Deleted` no longer stops the search | the gate test, and the random oracle |
+| a replayed delete removes the key instead of storing a tombstone | 11 tests |
+| flush silently drops tombstones | the gate test and 2 others |
+
+The gate test —
+`deletedKeysStayDeletedWhileOlderFilesStillHoldThem` — catches all three on its
+own. It flushes `k=v`, deletes `k`, flushes again, asserts the engine reports
+absent, then **opens the older file directly and proves the value is still
+physically there**. That is the shape of the whole milestone: correctness by
+shadowing, not by erasure.
+
+96 tests, up from 73.
+
+### Still open, carried from 1.3
+
+The block-sealing policy remains not test-pinned: four mutations of it reported
+"nothing failed", which is still believed to be Gradle staleness rather than weak
+tests. The mutation runner now uses `--rerun-tasks` and parses the XML results
+rather than the console text, so the next attempt should be trustworthy.

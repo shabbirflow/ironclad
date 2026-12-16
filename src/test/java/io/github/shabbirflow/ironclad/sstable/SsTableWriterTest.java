@@ -1,6 +1,6 @@
 package io.github.shabbirflow.ironclad.sstable;
 
-import io.github.shabbirflow.ironclad.storage.SkipList;
+import io.github.shabbirflow.ironclad.storage.Memtable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -247,7 +247,7 @@ class SsTableWriterTest {
     /** Catches: the flush path losing or reordering what the memtable held. */
     @Test
     void flushingAMemtableWritesEveryPairInOrder() throws IOException {
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         for (String key : List.of("pear", "apple", "fig", "cherry", "date")) {
             memtable.put(b(key), b(key.toUpperCase()));
         }
@@ -262,6 +262,28 @@ class SsTableWriterTest {
         assertThat(entries.stream().map(e -> s(e.key)).toList())
                 .containsExactly("apple", "cherry", "date", "fig", "pear");
         assertThat(s(entries.get(0).value)).isEqualTo("APPLE");
+    }
+
+    /**
+     * Catches: a flush that quietly drops tombstones. A file without them agrees
+     * with the older files it is supposed to override, so the deleted key comes
+     * back on the next read.
+     */
+    @Test
+    void flushingAMemtableKeepsItsTombstones() throws IOException {
+        Memtable memtable = new Memtable();
+        memtable.put(b("alive"), b("yes"));
+        memtable.delete(b("dead"));
+
+        SsTableInfo info = SsTableWriter.flush(memtable, table());
+
+        assertThat(info.entryCount()).isEqualTo(2);
+        List<Entry> entries = new Parser(Files.readAllBytes(table())).allEntries();
+        assertThat(s(entries.get(0).key)).isEqualTo("alive");
+        assertThat(entries.get(0).kind).isEqualTo(SsTableFormat.KIND_VALUE);
+        assertThat(s(entries.get(1).key)).isEqualTo("dead");
+        assertThat(entries.get(1).kind).isEqualTo(SsTableFormat.KIND_TOMBSTONE);
+        assertThat(entries.get(1).value).isNull();
     }
 
     /** Catches: a block checksum that is absent or does not cover the entries. */

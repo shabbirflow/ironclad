@@ -25,23 +25,57 @@ milestone 1.9 when there are throughput numbers to beat.
 writers, for A, B1 and B2 side by side. Keep the fsync call in one place so
 swapping is a small change.
 
-## Emptying the log
+## Segmented log
 
-**Now:** the log is never trimmed except for a torn tail. Good records stay
-forever, so the file grows without bound and recovery gets slower on every
-restart.
+**Now:** one log file, deleted whole on flush and reopened empty (milestone 1.5).
+Good enough while the engine is single-threaded: nothing can be appended to the
+log during the flush, so nothing can be lost by deleting it.
 
-**Later:** rotate into segments (`wal-000001.log`, `wal-000002.log`, always
-rotating **on a record boundary** so no record spans two files), and delete a
-segment once a memtable flush has written its records to an SSTable in sorted
-form. Deleting is only possible per file, because bytes cannot be removed from
-the front of a file.
+**Later:** segments (`wal-000001.log`, `wal-000002.log`), always rotating **on a
+record boundary** so no record spans two files, with a segment deleted once a
+flush has covered its records. Needed because with a second thread the memtable
+has to be frozen and a *new* segment opened before the flush starts, so writes
+arriving mid-flush land somewhere that will not be deleted.
 
-**Trigger:** milestone 1.3, the SSTable writer. Flushing is what first makes old
-log records redundant, so there is nothing to delete before it exists.
+**Trigger:** the first concurrent writer, which is also the trigger for the WAL
+group-commit item above. Both are the same underlying change.
 
-**What to measure:** recovery time against log size, which milestone 1.9 asks for
-anyway, and the pause a flush-plus-delete introduces.
+**What to measure:** the pause a flush introduces to writes arriving during it.
+
+## The flush window, once there are threads
+
+**Now:** `Engine.flush()` writes the memtable, publishes the file, deletes the
+log and swaps in a fresh memtable, all with no other thread running. A write
+landing between the write and the log deletion would be appended to a log that is
+about to go, and would not be in the new file either.
+
+**Later:** freeze the memtable, open a new one and a new log segment, *then*
+write the frozen one out in the background.
+
+**Trigger:** the moment anything other than one thread calls into the engine.
+Marked in the code at step 5 of `flush()`.
+
+**What to measure:** write latency during a flush, which is the whole reason to
+do it in the background.
+
+## Directory fsync on Windows
+
+**Now:** after publishing a new SSTable by rename, `Engine.syncDirectory()`
+attempts to fsync the directory and swallows the failure. On Linux it works; on
+Windows, opening a directory as a `FileChannel` fails and Java offers no
+alternative.
+
+**Consequence, stated plainly:** on Windows a published table can be durable while
+its directory entry is not, so a crash immediately after a flush could lose the
+new file. The records are still in the log only if the crash also predates the log
+deletion, which it may not.
+
+**Later:** a platform-specific path — on Windows, `FlushFileBuffers` on a handle
+opened with `FILE_FLAG_BACKUP_SEMANTICS`, reachable only through the Foreign
+Function API or JNI.
+
+**Trigger:** before any durability claim is made about a Windows deployment, or
+before the 1.9 torture tests run on Windows. Linux CI is not affected.
 
 ## Skip list node layout
 
@@ -59,12 +93,15 @@ fsync, so the work cannot show up.
 
 ## A Memtable interface
 
-**Now:** `SkipList` is used directly.
+**Now:** a concrete `Memtable` class wrapping `SkipList<StoredValue>` (milestone
+1.5). The engine depends on the class, not on an interface.
 
-**Later:** a small `Memtable` interface, so `ConcurrentSkipListMap` stays a
-swappable baseline and the engine does not depend on our implementation.
+**Later:** extract an interface, so `ConcurrentSkipListMap` stays a swappable
+baseline and a concurrent memtable can be dropped in without touching the engine.
 
-**Trigger:** milestone 1.3, when the flush path needs something to talk to.
+**Trigger:** the first alternative implementation — either the concurrent
+memtable, or 1.9 wanting to benchmark the engine on the JDK map to separate our
+skip list's cost from the engine's.
 
 ## Scratch array in findPredecessors
 

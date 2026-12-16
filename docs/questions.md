@@ -1506,3 +1506,87 @@ system's file handle. Closing without finishing leaves a file with no magic at t
 end, which is exactly what an interrupted flush looks like, and such a file is
 deleted and rebuilt from the log.
 
+
+## What even is MVCC?
+
+Multi-Version Concurrency Control. Instead of one slot per key that writers
+overwrite, every write appends a **new version** stamped with a timestamp, and a
+reader picks a timestamp and sees the world as it was at that instant.
+
+The payoff is that **readers never block writers and writers never block
+readers**: there is no lock to wait on, because a reader is looking at versions
+that are already frozen. The price is that the key encoding changes — the key on
+disk becomes `(user key, timestamp)` — and old versions have to be garbage
+collected eventually.
+
+## What are we losing by not doing MVCC?
+
+Consistent scans, mainly. Without it, a scan that takes 40 ms sees writes that
+land while it is running, so a "total balance" query can count money twice or not
+at all. You also lose snapshot reads, and the foundation that multi-key
+transactions are normally built on.
+
+What you do **not** lose: durability, crash safety, replication, or
+linearizability of single-key operations. Those come from the log and from Raft,
+not from MVCC. Milestones 2.1 and 2.2 add versioned keys and a timestamp oracle
+before Raft precisely so the key encoding is settled before real data exists.
+
+## What even is Hermitage?
+
+A published test suite (by Martin Kleppmann) of concrete two-transaction
+scenarios — dirty read, lost update, write skew, and so on — run against a
+database to find out which isolation anomalies it actually permits, as opposed to
+which ones its documentation claims it prevents. It is the standard way to check
+an isolation-level claim honestly. Deferred along with transactions.
+
+## Without MVCC, is this still a durable distributed database?
+
+Yes. Durable comes from the write-ahead log and `fsync`; distributed comes from
+Raft. What it is not, without transactions, is a *transactional* database — so
+the claim should read "distributed key-value store", not "distributed database
+with ACID transactions".
+
+## Why can't Java make an array of a generic type?
+
+`new Node<V>[n]` does not compile, ever. Generics are **erased**: at runtime
+`Node<V>` is just `Node`. Arrays are the opposite — they check the type of every
+element *at runtime* and throw `ArrayStoreException`. So a `Node<V>[]` would be an
+object that promises runtime checking of a type that no longer exists at runtime.
+
+The workaround every JDK collection uses, including `ArrayList`:
+
+```java
+@SuppressWarnings("unchecked")
+Node<V>[] next = (Node<V>[]) new Node[height];
+```
+
+Safe only when the array never escapes the class and nothing but a `Node<V>` is
+ever stored in it.
+
+## Why write the new SSTable under a .tmp name and rename it?
+
+Because a crash halfway through writing `sstable-000007.sst` would leave a file
+whose *name* looks complete. Writing to `sstable-000007.sst.tmp` and then renaming
+it after the fsync means the published name appears atomically: a rename within
+one directory either happens completely or not at all, so no reader can ever open
+a half-written table. Stray `.tmp` files are deleted on the next open, since
+nothing ever referenced them and their records are still in the log.
+
+## Why fsync the directory too, and why is that a no-op on Windows?
+
+A file's bytes and the directory entry naming that file are two separate writes.
+You can fsync the file, crash, and find the file invisible because the directory
+entry never reached the disk. POSIX fixes this by letting you open the directory
+and fsync *it*.
+
+Windows has no equivalent reachable from Java — opening a directory as a
+`FileChannel` fails. Ironclad attempts it and swallows the failure, which means
+durability on Windows is weaker than on Linux by exactly this one gap. Recorded in
+docs/deferred.md rather than papered over.
+
+## Why does Engine.close() not flush the memtable?
+
+Deliberately, so that a clean shutdown and a `kill -9` take the **same** code
+path. Everything in the memtable is already in the log, and the next `open()`
+replays it. If close flushed, the recovery path would only ever run after real
+crashes — which is the best way to end up with a recovery path nobody has tested.

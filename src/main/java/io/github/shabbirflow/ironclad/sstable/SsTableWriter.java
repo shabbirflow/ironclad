@@ -1,7 +1,9 @@
 package io.github.shabbirflow.ironclad.sstable;
 
 import io.github.shabbirflow.ironclad.bytes.Varints;
+import io.github.shabbirflow.ironclad.storage.Memtable;
 import io.github.shabbirflow.ironclad.storage.SkipList;
+import io.github.shabbirflow.ironclad.storage.StoredValue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -88,11 +90,22 @@ public final class SsTableWriter implements AutoCloseable {
     /**
      * Writes every entry of a memtable to a new file, in key order, which is what
      * lane 0 of the skip list already is: a flush does no sorting at all.
+     *
+     * Tombstones are written, not skipped. Dropping them here would publish a file
+     * that silently agrees with the older files it is meant to override, which is
+     * the resurrection bug in its purest form. They are only safe to drop during a
+     * compaction that rewrites every file holding the key — milestone 1.7.
      */
-    public static SsTableInfo flush(SkipList memtable, Path path) throws IOException {
+    public static SsTableInfo flush(Memtable memtable, Path path) throws IOException {
         try (SsTableWriter writer = create(path)) {
-            for (SkipList.Entry entry : memtable) {
-                writer.add(entry.key(), entry.value());
+            for (SkipList.Entry<StoredValue> entry : memtable) {
+                // The memtable's two cases become the file's two kinds. A switch,
+                // so a third kind of stored value would break the build here rather
+                // than quietly fail to reach disk.
+                switch (entry.value()) {
+                    case StoredValue.Value value -> writer.add(entry.key(), value.bytes());
+                    case StoredValue.Tombstone ignored -> writer.addTombstone(entry.key());
+                }
             }
             return writer.finish();
         }

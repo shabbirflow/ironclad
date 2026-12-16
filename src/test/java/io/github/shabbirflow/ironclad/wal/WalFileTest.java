@@ -1,6 +1,8 @@
 package io.github.shabbirflow.ironclad.wal;
 
+import io.github.shabbirflow.ironclad.storage.Memtable;
 import io.github.shabbirflow.ironclad.storage.SkipList;
+import io.github.shabbirflow.ironclad.storage.StoredValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -42,12 +44,23 @@ class WalFileTest {
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
-    private static List<String> contentsOf(SkipList memtable) {
+    /** Renders the memtable, tombstones included, so a delete is visible in the output. */
+    private static List<String> contentsOf(Memtable memtable) {
         List<String> entries = new ArrayList<>();
-        for (SkipList.Entry entry : memtable) {
-            entries.add(s(entry.key()) + "=" + s(entry.value()));
+        for (SkipList.Entry<StoredValue> entry : memtable) {
+            String value = switch (entry.value()) {
+                case StoredValue.Value present -> s(present.bytes());
+                case StoredValue.Tombstone ignored -> "<deleted>";
+            };
+            entries.add(s(entry.key()) + "=" + value);
         }
         return entries;
+    }
+
+    /** The value held for a key, or null when the memtable holds a tombstone or nothing. */
+    private static String valueOf(Memtable memtable, String key) {
+        StoredValue stored = memtable.get(b(key));
+        return stored instanceof StoredValue.Value value ? s(value.bytes()) : null;
     }
 
     /** Catches: nothing at all working. Write three records, get three back. */
@@ -59,7 +72,7 @@ class WalFileTest {
             writer.append(new WalRecord.Put(b("c"), b("3")));
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable);
 
         assertThat(result.recordsApplied()).isEqualTo(3);
@@ -77,11 +90,13 @@ class WalFileTest {
             writer.append(new WalRecord.Delete(b("a")));
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         WalReader.replay(log(), memtable);
 
-        assertThat(memtable.get(b("a"))).isNull();
-        assertThat(s(memtable.get(b("b")))).isEqualTo("2");
+        // A tombstone, emphatically not an absence: replaying a delete as a removal
+        // would let an older SSTable answer for this key and resurrect it.
+        assertThat(memtable.get(b("a"))).isEqualTo(StoredValue.TOMBSTONE);
+        assertThat(valueOf(memtable, "b")).isEqualTo("2");
     }
 
     /** Catches: replaying out of order. The last write of a key must win. */
@@ -93,16 +108,16 @@ class WalFileTest {
             writer.append(new WalRecord.Put(b("k"), b("third")));
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         WalReader.replay(log(), memtable);
 
-        assertThat(s(memtable.get(b("k")))).isEqualTo("third");
+        assertThat(valueOf(memtable, "k")).isEqualTo("third");
     }
 
     /** Catches: a first start exploding instead of beginning empty. */
     @Test
     void replayingAMissingLogIsNotAnError() throws IOException {
-        RecoveryResult result = WalReader.replay(log(), new SkipList());
+        RecoveryResult result = WalReader.replay(log(), new Memtable());
 
         assertThat(result.stopReason()).isEqualTo(RecoveryResult.StopReason.NO_LOG);
         assertThat(result.recordsApplied()).isZero();
@@ -126,7 +141,7 @@ class WalFileTest {
         ByteBuffer third = WalCodec.encode(new WalRecord.Put(b("c"), b("3")));
         appendRaw(third.slice(0, 5));
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable);
 
         assertThat(result.recordsApplied()).isEqualTo(2);
@@ -151,7 +166,7 @@ class WalFileTest {
 
         flipByte(firstRecordBytes + WalCodec.HEADER_BYTES + 1);   // inside record two
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable);
 
         assertThat(result.recordsApplied()).isEqualTo(1);
@@ -174,13 +189,13 @@ class WalFileTest {
             }
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable, 17);   // 17 bytes per chunk
 
         assertThat(result.recordsApplied()).isEqualTo(200);
         assertThat(result.stopReason()).isEqualTo(RecoveryResult.StopReason.CLEAN_END);
         assertThat(memtable.size()).isEqualTo(200);
-        assertThat(s(memtable.get(b("key199")))).isEqualTo("value-199");
+        assertThat(valueOf(memtable, "key199")).isEqualTo("value-199");
     }
 
     /** Catches: a record larger than the chunk looping forever instead of growing the buffer. */
@@ -195,12 +210,12 @@ class WalFileTest {
             writer.append(new WalRecord.Put(b("after"), b("2")));
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable, 64);   // far smaller than the record
 
         assertThat(result.recordsApplied()).isEqualTo(3);
-        assertThat(memtable.get(b("big"))).hasSize(5_000);
-        assertThat(s(memtable.get(b("after")))).isEqualTo("2");
+        assertThat(valueOf(memtable, "big")).hasSize(5_000);
+        assertThat(valueOf(memtable, "after")).isEqualTo("2");
     }
 
     /** Catches: a second replay of an already-recovered log changing anything. */
@@ -212,8 +227,8 @@ class WalFileTest {
             writer.append(new WalRecord.Put(b("b"), b("2")));
         }
 
-        RecoveryResult first = WalReader.replay(log(), new SkipList());
-        RecoveryResult second = WalReader.replay(log(), new SkipList());
+        RecoveryResult first = WalReader.replay(log(), new Memtable());
+        RecoveryResult second = WalReader.replay(log(), new Memtable());
 
         assertThat(second).isEqualTo(first);
     }
@@ -226,13 +241,13 @@ class WalFileTest {
         }
         appendRaw(WalCodec.encode(new WalRecord.Put(b("torn"), b("x"))).slice(0, 6));
 
-        WalReader.replay(log(), new SkipList());        // drops the torn tail
+        WalReader.replay(log(), new Memtable());        // drops the torn tail
 
         try (WalWriter writer = WalWriter.open(log())) {
             writer.append(new WalRecord.Put(b("b"), b("2")));
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable);
 
         assertThat(result.stopReason()).isEqualTo(RecoveryResult.StopReason.CLEAN_END);
@@ -271,13 +286,13 @@ class WalFileTest {
             }
         }
 
-        SkipList memtable = new SkipList();
+        Memtable memtable = new Memtable();
         RecoveryResult result = WalReader.replay(log(), memtable);
 
         assertThat(result.recordsApplied()).isEqualTo(10_000);
         assertThat(result.isClean()).isTrue();
         assertThat(memtable.size()).isEqualTo(10_000);
-        assertThat(s(memtable.get(b("k9999")))).isEqualTo("v9999");
+        assertThat(valueOf(memtable, "k9999")).isEqualTo("v9999");
     }
 
     // ---- helpers that damage the file the way a crash would ----
