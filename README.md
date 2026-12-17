@@ -23,6 +23,12 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
 
 ## What works today
 
+- **Bloom filters** — a bitmap per file that answers "definitely not here" or
+  "maybe", so a lookup for an absent key skips the file with **no disk read at
+  all**. It can only err by saying "maybe" about a key that is absent, which wastes
+  one read and still returns the right answer; a false negative is structurally
+  impossible, because bits are only ever set. The first hash shipped with a real
+  bug and the test blessed it — [DECISIONS.md](DECISIONS.md) has the autopsy.
 - **The engine** — `put`, `get` and `delete` over the log, the memtable and a
   stack of immutable files. A read checks the memtable, then the files newest to
   oldest, and **a tombstone stops the search**, so a deleted key reads as absent
@@ -46,7 +52,7 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-96 tests, run on every push. Several of them have been
+114 tests, run on every push. Several of them have been
 [mutation-checked](DECISIONS.md) by deliberately breaking the code to confirm the
 tests notice.
 
@@ -68,15 +74,18 @@ without consequence, so it pays nothing for durability and spends it all on
 pointers.
 
 ```
-SSTable:  [ data block ][ data block ] … [ index block ][ footer : 32 B ]
+SSTable:  [ data block ][ data block ] … [ bloom filter ][ index block ][ footer : 44 B ]
 block:    [ entry ][ entry ] … [ crc32c : 4 ]
 entry:    [ kind : 1 ][ keyLen : varint ][ key ][ valueLen : varint ][ value ]
+filter:   [ bitCount : 4 ][ hashCount : 1 ][ bits ][ crc32c : 4 ]
 index:    one row per block — [ keyLen : varint ][ first key ][ offset : 8 ][ length : 4 ]
-footer:   [ indexOffset : 8 ][ indexLength : 4 ][ entryCount : 8 ][ version : 4 ][ magic : 8 ]
+footer:   [ indexOffset : 8 ][ indexLength : 4 ][ filterOffset : 8 ][ filterLength : 4 ]
+          [ entryCount : 8 ][ version : 4 ][ magic : 8 ]
 ```
 
-A lookup reads the last 32 bytes, then the index, then **one block**. Two small
-reads to open a file of any size, and one read per key after that.
+Opening a file of any size costs three small reads — footer, index, filter — all of
+which then stay in RAM. After that a present key costs **one block read**, and an
+absent one usually costs **none**.
 
 ## The read path
 
@@ -90,14 +99,15 @@ get("user:42")
                      out of files    -> absent
 ```
 
-Deletes work by shadowing, not by erasure: the old value is still on the disk and
-is simply unreachable. That is forced by the format — an SSTable is immutable, so
+Each file is asked only after its bloom filter says "maybe", so most of those steps
+cost nothing. Deletes work by shadowing, not by erasure: the old value is still on
+the disk and is simply unreachable. That is forced by the format — an SSTable is immutable, so
 a delete has nowhere to go but a newer file.
 
 ## Running it
 
 ```bash
-./gradlew test          # 96 tests
+./gradlew test          # 114 tests
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
 ```

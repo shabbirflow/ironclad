@@ -58,7 +58,7 @@ class SsTableWriterTest {
         Footer footer = Footer.of(bytes);
 
         assertThat(footer.magic).isEqualTo("IRONCLAD");
-        assertThat(footer.version).isEqualTo(1);
+        assertThat(footer.version).isEqualTo(2);
         assertThat(footer.entryCount).isEqualTo(1);
     }
 
@@ -286,6 +286,29 @@ class SsTableWriterTest {
         assertThat(entries.get(1).value).isNull();
     }
 
+    /**
+     * Catches: the filter landing in the wrong part of the file. The layout is
+     * data, then filter, then index, then footer — if the filter overlapped either
+     * neighbour, every lookup in the file would read the wrong bytes.
+     */
+    @Test
+    void theFilterSitsBetweenTheDataAndTheIndex() throws IOException {
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            for (int i = 0; i < 500; i++) {
+                writer.add(b(String.format("key%04d", i)), b("v" + i));
+            }
+            writer.finish();
+        }
+
+        Footer footer = new Parser(Files.readAllBytes(table())).footer();
+        List<Block> blocks = new Parser(Files.readAllBytes(table())).blocks();
+        Block lastDataBlock = blocks.get(blocks.size() - 1);
+
+        assertThat(footer.filterOffset).isEqualTo(lastDataBlock.offset + lastDataBlock.length);
+        assertThat(footer.filterOffset + footer.filterLength).isEqualTo(footer.indexOffset);
+        assertThat(footer.version).isEqualTo(2);
+    }
+
     /** Catches: a block checksum that is absent or does not cover the entries. */
     @Test
     void aFlippedByteInsideABlockBreaksThatBlocksChecksum() throws IOException {
@@ -311,19 +334,22 @@ class SsTableWriterTest {
 
     private record Block(long offset, int length, List<Entry> entries) {}
 
-    private record Footer(long indexOffset, int indexLength, long entryCount, int version, String magic) {
+    private record Footer(long indexOffset, int indexLength, long filterOffset, int filterLength,
+                          long entryCount, int version, String magic) {
 
         static Footer of(byte[] file) {
             ByteBuffer buffer = ByteBuffer.wrap(file, file.length - SsTableFormat.FOOTER_BYTES,
                     SsTableFormat.FOOTER_BYTES);
             long indexOffset = buffer.getLong();
             int indexLength = buffer.getInt();
+            long filterOffset = buffer.getLong();
+            int filterLength = buffer.getInt();
             long entryCount = buffer.getLong();
             int version = buffer.getInt();
             byte[] magic = new byte[8];
             buffer.get(magic);
-            return new Footer(indexOffset, indexLength, entryCount, version,
-                    new String(magic, StandardCharsets.US_ASCII));
+            return new Footer(indexOffset, indexLength, filterOffset, filterLength, entryCount,
+                    version, new String(magic, StandardCharsets.US_ASCII));
         }
     }
 

@@ -33,6 +33,9 @@ public final class SsTableReader implements Closeable {
     /** Parsed once at open. Rows are variable length, so they cannot be searched in place. */
     private final IndexRow[] index;
 
+    /** Parsed once at open and held in RAM: answers "definitely not here" for free. */
+    private final BloomFilter filter;
+
     private final long entryCount;
 
     /** Computed on demand: the index only holds each block's FIRST key. */
@@ -41,10 +44,15 @@ public final class SsTableReader implements Closeable {
     /** Counts block reads, so a test can prove a lookup costs exactly one. */
     private long blockReads;
 
-    private SsTableReader(FileChannel channel, long fileBytes, IndexRow[] index, long entryCount) {
+    /** Counts lookups the filter answered alone, so a test can prove it is working. */
+    private long filterRejections;
+
+    private SsTableReader(FileChannel channel, long fileBytes, IndexRow[] index,
+                          BloomFilter filter, long entryCount) {
         this.channel = channel;
         this.fileBytes = fileBytes;
         this.index = index;
+        this.filter = filter;
         this.entryCount = entryCount;
     }
 
@@ -63,12 +71,14 @@ public final class SsTableReader implements Closeable {
                 throw new IOException(path + " is too small to be an SSTable: " + fileBytes + " bytes");
             }
 
-            // The footer is always the last 32 bytes, which is the one thing a
+            // The footer is always the last 44 bytes, which is the one thing a
             // reader can know without knowing anything else.
             ByteBuffer footer = readAt(channel, fileBytes - SsTableFormat.FOOTER_BYTES,
                     SsTableFormat.FOOTER_BYTES);
             long indexOffset = footer.getLong();
             int indexLength = footer.getInt();
+            long filterOffset = footer.getLong();
+            int filterLength = footer.getInt();
             long entryCount = footer.getLong();
             int version = footer.getInt();
             byte[] magic = new byte[SsTableFormat.MAGIC.length];
@@ -94,10 +104,22 @@ public final class SsTableReader implements Closeable {
                         + ", length " + indexLength + ", in a file of " + fileBytes + " bytes");
             }
 
-            IndexRow[] index = readIndex(channel, path, indexOffset, indexLength, indexEnd);
+            // The filter lives between the data and the index, so its end must not
+            // run into the index. Same rule as above: bounds before belief.
+            if (filterOffset < 0 || filterLength <= SsTableFormat.CHECKSUM_BYTES
+                    || filterOffset + filterLength > indexOffset) {
+                throw new IOException(path + " has an impossible bloom filter: offset " + filterOffset
+                        + ", length " + filterLength + ", with the index at " + indexOffset);
+            }
 
-            // Two reads to open, whatever the file's size: the footer and the index.
-            return new SsTableReader(channel, fileBytes, index, entryCount);
+            IndexRow[] index = readIndex(channel, path, indexOffset, indexLength, indexEnd);
+            BloomFilter filter = BloomFilter.parse(
+                    readAt(channel, filterOffset, filterLength), path + " bloom filter");
+
+            // Three reads to open, whatever the file's size: footer, index, filter.
+            // All three then live in RAM for as long as the reader is open, so a
+            // lookup costs at most one more.
+            return new SsTableReader(channel, fileBytes, index, filter, entryCount);
         } catch (IOException | RuntimeException e) {
             channel.close();        // do not leak a handle when open fails
             throw e;
@@ -174,6 +196,15 @@ public final class SsTableReader implements Closeable {
      * The value for this key, a tombstone, or nothing. One block read at most.
      */
     public Lookup get(byte[] key) throws IOException {
+        // The filter first, because a definite "no" here costs ZERO disk reads.
+        // It can only err by saying "maybe" about a key that is absent, which
+        // wastes one block read and still returns the right answer. It can never
+        // say "no" about a key that is present — see BloomFilter's invariant.
+        if (!filter.mightContain(key)) {
+            filterRejections++;
+            return Lookup.NOT_IN_THIS_FILE;
+        }
+
         // An empty file answers for nothing. Also guards the binary search below.
         if (index.length == 0) {
             return Lookup.NOT_IN_THIS_FILE;
@@ -310,6 +341,15 @@ public final class SsTableReader implements Closeable {
     }
 
     /** How many blocks have been read since opening: one per lookup, by design. */
+    /** How many lookups the filter settled without touching the disk. */
+    public long filterRejections() {
+        return filterRejections;
+    }
+
+    public BloomFilter filter() {
+        return filter;
+    }
+
     public long blockReads() {
         return blockReads;
     }

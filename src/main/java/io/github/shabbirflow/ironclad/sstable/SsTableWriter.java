@@ -58,6 +58,17 @@ public final class SsTableWriter implements AutoCloseable {
     /** One row per block written so far, in file order, which is also key order. */
     private final List<IndexEntry> index = new ArrayList<>();
 
+    /**
+     * One 64-bit hash per key added, kept until finish() can size the bloom
+     * filter. Eight bytes an entry, and nothing else about the key is retained.
+     *
+     * Why keep them at all: the filter's size depends on the number of keys, which
+     * is only known once the last one has arrived, and a bloom filter cannot be
+     * resized. LevelDB and RocksDB buffer the hashes for exactly this reason.
+     */
+    private long[] keyHashes = new long[1024];
+    private int keyHashCount;
+
     /** Bytes written to the file so far, so also where the next block will start. */
     private long fileOffset;
 
@@ -163,6 +174,11 @@ public final class SsTableWriter implements AutoCloseable {
             block.put(value);
         }
 
+        // Every key goes into the bloom filter, TOMBSTONES INCLUDED. A deleted key
+        // still has to be findable here, or the engine skips this file, drops to an
+        // older one and resurrects the value the tombstone exists to hide.
+        recordKeyHash(key);
+
         // The first key to land in an empty block becomes that block's index key.
         if (entriesInBlock == 0) {
             firstKeyInBlock = key;
@@ -206,9 +222,19 @@ public final class SsTableWriter implements AutoCloseable {
         firstKeyInBlock = null;
     }
 
+    /** Doubles the hash array when it fills. The usual amortised-growth trick. */
+    private void recordKeyHash(byte[] key) {
+        if (keyHashCount == keyHashes.length) {
+            long[] bigger = new long[keyHashes.length * 2];
+            System.arraycopy(keyHashes, 0, bigger, 0, keyHashCount);
+            keyHashes = bigger;
+        }
+        keyHashes[keyHashCount++] = BloomFilter.hash64(key);
+    }
+
     /**
-     * Seals the last block, writes the index and the footer, and makes the whole
-     * file durable. Returning means the file is complete and readable.
+     * Seals the last block, writes the filter, the index and the footer, and makes
+     * the whole file durable. Returning means the file is complete and readable.
      */
     public SsTableInfo finish() throws IOException {
         if (finished) {
@@ -217,9 +243,15 @@ public final class SsTableWriter implements AutoCloseable {
 
         finishBlock();                        // whatever was still being filled
 
-        long indexOffset = fileOffset;        // the index starts right after the data
+        // The filter goes between the data and the index, sized now that the key
+        // count is final. An empty file gets an all-zero filter, which correctly
+        // rejects every key it is asked about.
+        long filterOffset = fileOffset;
+        int filterLength = writeFilter();
+
+        long indexOffset = fileOffset;        // the index starts after the filter
         int indexLength = writeIndex();
-        writeFooter(indexOffset, indexLength);
+        writeFooter(indexOffset, indexLength, filterOffset, filterLength);
 
         // One force for the whole file: nothing in it is usable until the footer
         // lands, so there is nothing worth protecting before that point.
@@ -227,6 +259,20 @@ public final class SsTableWriter implements AutoCloseable {
         finished = true;
 
         return new SsTableInfo(entryCount, index.size(), fileOffset, firstKey, lastKey);
+    }
+
+    /**
+     * Builds the bloom filter from the hashes collected so far and writes it,
+     * returning its size so the footer can record it. Carries its own checksum,
+     * because it is read as a unit.
+     */
+    private int writeFilter() throws IOException {
+        BloomFilter filter = BloomFilter.of(keyHashes, keyHashCount);
+        ByteBuffer bytes = filter.toBytes();
+        int length = bytes.remaining();
+        writeFully(bytes);
+        fileOffset += length;
+        return length;
     }
 
     /**
@@ -264,16 +310,19 @@ public final class SsTableWriter implements AutoCloseable {
     }
 
     /**
-     * The last 32 bytes: where the index is, how big it is, how many entries the
-     * file holds, the format version, and the magic.
+     * The last 44 bytes: where the index and the filter are, how big they are, how
+     * many entries the file holds, the format version, and the magic.
      *
      * Fixed size is the point. A reader knows nothing about this file, so it seeks
-     * to fileSize - 32 and starts there.
+     * to fileSize - 44 and starts there.
      */
-    private void writeFooter(long indexOffset, int indexLength) throws IOException {
+    private void writeFooter(long indexOffset, int indexLength,
+                             long filterOffset, int filterLength) throws IOException {
         ByteBuffer footer = ByteBuffer.allocate(SsTableFormat.FOOTER_BYTES);
         footer.putLong(indexOffset);          // 8
         footer.putInt(indexLength);           // 4
+        footer.putLong(filterOffset);         // 8
+        footer.putInt(filterLength);          // 4
         footer.putLong(entryCount);           // 8
         footer.putInt(SsTableFormat.VERSION); // 4
         footer.put(SsTableFormat.MAGIC);      // 8, and last: its presence proves
