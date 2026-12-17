@@ -292,6 +292,19 @@ public final class Engine implements Closeable {
     }
 
     /**
+     * Block reads across every open table. The one number that says whether the
+     * bloom filters are earning their keep: without them an absent key costs one
+     * read per file, with them it costs none.
+     */
+    public long blockReads() {
+        long total = 0;
+        for (SsTableReader table : tables) {
+            total += table.blockReads();
+        }
+        return total;
+    }
+
+    /**
      * Closes the log and every open table, and deliberately does NOT flush.
      * Everything in the memtable is already in the log, and the next open replays
      * it — so a clean shutdown and a kill -9 take the identical code path. Flushing

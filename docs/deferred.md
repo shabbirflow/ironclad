@@ -132,3 +132,58 @@ note beside every published number.
 
 **Trigger:** before any number leaves the repo, which the build plan wants in
 Phase 5.
+
+## The bloom hash carries 32 bits, not 64
+
+**Now:** `BloomFilter.hash64` is CRC32C expanded to 64 bits by the splitmix64
+finalizer. The spreading is excellent — measured at parity with SHA-256 on every
+key distribution tried, including at a power-of-two bit count — but the *entropy*
+is still CRC32C's 32 bits. Two distinct keys whose CRC32C collides get the same
+64-bit hash. Measured: 481 collisions per 2,000,000 random 16-byte keys, exactly
+the 32-bit birthday prediction. SHA-256 over the same keys: zero.
+
+**Consequence:** about 0.02 percentage points of extra false positives at a
+million keys per file, which is 2% of the 0.82% budget and invisible. It scales as
+n / 2^32, so at roughly 43 million keys in one file it would equal the entire
+budget and double the filter's error rate.
+
+**Later:** a full 64-bit hash — Murmur3 x64_128 or xxHash64, about 25 to 30 lines
+with no new dependency. A cheaper half-measure also works: a second CRC32C over
+the key *reversed*, which restores full entropy at roughly 1.7x the hash cost on
+short keys.
+
+**Trigger:** SSTables above ~10 million entries, which compaction in 1.7 can
+produce by merging. Not reachable from a single memtable flush.
+
+**What to measure:** distinct-hash count at the target key count, and the false
+positive rate against the 0.82% theoretical.
+
+## Bloom filters are defeatable by chosen keys
+
+**Now:** CRC32C is linear over GF(2), so hash *differences* depend linearly on key
+differences and collisions can be CONSTRUCTED rather than searched for. XORing the
+five bytes `f1 76 ec 05 01` into the start of any key leaves `hash64` unchanged —
+verified at 20000/20000 random keys at lengths 8, 16 and 40, for every CRC-based
+variant tried, including the salt placements and the splitmix finalizer. The
+kernel for a 16-byte key has dimension 96, so 2^96 - 1 such masks exist.
+
+**Consequence:** a caller who chooses keys can insert one key and then look up its
+masked twins, each of which the filter is guaranteed to wave through, turning a
+free negative lookup into a full block read in every file. An amplification denial
+of service, not a correctness break: no false negative is possible, so nothing is
+ever lost or resurrected — only slowed down.
+
+**Why no fix is in place:** this is a property of CRC itself. Salt placement does
+not help, the splitmix finalizer does not help, and Murmur3 and xxHash are also
+non-cryptographic, so they raise the cost from "linear algebra" to "collision
+search" without closing the door. Actually closing it needs a keyed hash, or a
+per-file random seed stored in the footer so the attacker cannot predict the
+mapping.
+
+**Trigger:** the moment keys become attacker-controlled — a multi-tenant
+deployment, a public API, or any user-supplied key namespace. Not live for a
+single-tenant learning database, and the whole point of recording it here is that
+it must not be forgotten if that changes.
+
+**What to measure:** false positive rate against masked twins, which should be
+0.8% and is currently 100%.

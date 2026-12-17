@@ -1590,3 +1590,95 @@ Deliberately, so that a clean shutdown and a `kill -9` take the **same** code
 path. Everything in the memtable is already in the log, and the next `open()`
 replays it. If close flushed, the recovery path would only ever run after real
 crashes — which is the best way to end up with a recovery path nobody has tested.
+
+## What is entryCount, and how many pairs fit in a file?
+
+`entryCount` is the number of key/value pairs in the **whole file**, tombstones
+included. Not blocks, not index rows — the index row count *is* the block count.
+
+It is 8 **bytes**, which is 64 **bits**, so it holds up to about 9.2 quintillion.
+(1 byte = 8 bits = 255; 4 bytes = 32 bits = ~4.3 billion; 8 bytes = 64 bits.)
+
+Realistically: with a 4 MB memtable and ~162 bytes per entry in RAM, a flush
+produces around 25,000 entries. On disk those cost ~35 bytes each, so about 900 KB.
+After compaction merges files, millions.
+
+**Why 8 bytes for a number that will never exceed a few million:** the rule is
+*fields that appear once per file get fixed width, fields that appear once per
+entry get varints*. `entryCount` appears once, so 4 extra bytes cost nothing, ever;
+capping a file at 4.3 billion entries to save them would be a bad trade. `keyLen`
+appears once per entry, so 4-byte lengths would waste 60 KB in a 20,000-entry file
+— hence the varint. Same logic: `offset` is 8 bytes (a file can pass 2 GB),
+`length` is 4 (one block never can).
+
+## Can you loop over a Deque without removing elements?
+
+Yes. The distinction is abstract data type versus Java class. A stack or queue *as
+a concept* only lets you touch the ends; `java.util.Deque` extends `Collection`, so
+it is a stack, a queue, and an iterable collection at once.
+
+Destructive: `push`/`pop`, `offer`/`poll`, `addFirst`/`removeLast`. Non-destructive:
+for-each, `size`, `contains`, `stream`, `descendingIterator`.
+
+`ArrayDeque` is a circular array, so a for-each walks it front to back with no
+copying. `Engine.get` relies on this: if its loop popped instead, the first lookup
+would empty the engine's list of SSTables.
+
+Do not use `java.util.Stack` — it is legacy, synchronised, and its iterator runs
+bottom-to-top, the opposite of pop order.
+
+## How does a bloom filter work, in one paragraph?
+
+A row of bits, all zero. A rule turns each key into k bit positions; adding a key
+sets those k bits, testing a key checks them. **Any one of them still zero proves
+the key was never added** — if it had been, that bit would have been set, and bits
+are never cleared. All k set means "maybe": those bits could have been set by other
+keys.
+
+So the only possible error is a false positive, which costs one wasted block read
+and still returns the correct answer. A false negative — the dangerous direction —
+is structurally impossible, which is the only reason this is safe to put in front
+of a database.
+
+At 10 bits per key and k = 7 the false positive rate is about 0.8%, so a million
+keys cost 1.25 MB of RAM and 99%+ of absent lookups cost no disk read at all.
+
+## Why did the filter's false positive rate come out *better* than theory?
+
+Because it was broken. This is worth remembering: the theoretical rate is a bound
+you approach, not beat. A measurement that beats the prediction is a symptom, not a
+pass.
+
+The first hash ran CRC32C twice, once over `SALT || key`. CRC is linear, so
+prepending fixed bytes leaves the key-dependent part unchanged, making
+`high XOR low` a constant per key length — one distinct value across 20,000 keys.
+The two "independent" halves were the same 32 bits. Variable-length text keys
+accidentally hid it, because differing key *lengths* changed the constant; that is
+the only family the test used, and it measured 0.625% instead of the correct 0.841%.
+
+On fixed-width binary keys the same code measured 1.47%, and when the bit count
+landed on a power of two, 33%.
+
+## What is splitmix64's finalizer, and why use it after a CRC?
+
+Three lines: multiply by a large odd constant, xor with a right-shifted copy of
+itself, repeat with different shifts. The multiply carries influence from low bits
+upward, the xor-shift carries it back down, so after a couple of rounds every
+output bit depends on every input bit — "avalanche".
+
+CRC32C detects changes well but spreads bits badly, and gives only 32 of them. The
+finalizer turns those 32 into 64 well-spread ones. You do not need to know why the
+particular constants work. What it does **not** add is entropy: two keys whose
+CRC32C collides still produce the same final hash.
+
+## Why is CRC bad for anything adversarial?
+
+CRC is linear over GF(2): the difference between two CRCs depends only on the
+difference between the two inputs, linearly. So collisions can be **solved for** by
+Gaussian elimination rather than searched for. XORing the five bytes
+`f1 76 ec 05 01` into the start of any key leaves our `hash64` unchanged — verified
+at 20000/20000. No salt placement or bit mixing fixes it; the linearity is in the
+CRC itself.
+
+It is fine for its real job, block checksums, where the threat is a flipped bit and
+not an opponent.

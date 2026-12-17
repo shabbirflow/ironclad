@@ -8,7 +8,7 @@ import java.nio.charset.StandardCharsets;
  *
  * The file:
  *
- *   [ data block 0 ][ data block 1 ] ... [ index block ][ footer : 32 bytes ]
+ *   [ data block 0 ][ data block 1 ] ... [ bloom filter ][ index block ][ footer : 44 bytes ]
  *
  * A block:
  *
@@ -23,14 +23,25 @@ import java.nio.charset.StandardCharsets;
  *
  *   [ keyLen : varint ][ first key of the block ][ offset : 8 ][ length : 4 ]
  *
- * The footer, always the last 32 bytes:
+ * The bloom filter, one per file, covering every key including tombstones:
  *
- *   [ indexOffset : 8 ][ indexLength : 4 ][ entryCount : 8 ][ version : 4 ][ magic : 8 ]
+ *   [ bitCount : 4 ][ hashCount : 1 ][ bits ][ crc32c : 4 ]
+ *
+ * The footer, always the last 44 bytes:
+ *
+ *   [ indexOffset : 8 ][ indexLength : 4 ][ filterOffset : 8 ][ filterLength : 4 ]
+ *   [ entryCount : 8 ][ version : 4 ][ magic : 8 ]
  *
  * Why the index is at the end: its contents are unknown until every block has
  * been written, and we write forward without seeking back. Why the footer is a
- * fixed size: a reader can always seek to fileSize - 32 and find it, knowing
+ * fixed size: a reader can always seek to fileSize - 44 and find it, knowing
  * nothing else about the file.
+ *
+ * Note where version sits: immediately before the magic, so it is always at
+ * fileSize - 12 whatever the footer's size becomes. That makes it possible for a
+ * future reader to read the version first and then choose how many bytes of
+ * footer to parse. This build does not do that — with no version 1 files in
+ * existence there is nothing to be compatible with — but the layout allows it.
  */
 public final class SsTableFormat {
 
@@ -48,10 +59,14 @@ public final class SsTableFormat {
      * not know refuses loudly, instead of misparsing one field and returning a key
      * that is half of one key and half of another.
      */
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
 
-    /** indexOffset(8) + indexLength(4) + entryCount(8) + version(4) + magic(8). */
-    public static final int FOOTER_BYTES = 32;
+    /**
+     * indexOffset(8) + indexLength(4) + filterOffset(8) + filterLength(4) +
+     * entryCount(8) + version(4) + magic(8). Was 32 in version 1, before the
+     * bloom filter needed somewhere to say where it lives.
+     */
+    public static final int FOOTER_BYTES = 44;
 
     /** Checksum per block, not per file: you verify what you actually read. */
     public static final int CHECKSUM_BYTES = 4;

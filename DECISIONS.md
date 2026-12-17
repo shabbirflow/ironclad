@@ -650,3 +650,147 @@ The block-sealing policy remains not test-pinned: four mutations of it reported
 "nothing failed", which is still believed to be Gradle staleness rather than weak
 tests. The mutation runner now uses `--rerun-tasks` and parses the XML results
 rather than the console text, so the next attempt should be trustworthy.
+
+---
+
+## Milestone 1.6 — bloom filters, and a bug that got past its own test
+
+**What we built.** A bloom filter per SSTable, stored inside the file between the
+data blocks and the index, loaded into RAM at `open`, consulted before the index
+on every lookup. An absent key now costs zero disk reads instead of one per file.
+Format version 1 -> 2, footer 32 -> 44 bytes.
+
+**The invariant.** A key that was added always answers "maybe". False positives
+are possible and cost one wasted block read; false negatives are impossible,
+because bits are only ever set, never cleared. That one-sidedness is the whole
+reason this is safe in a database — a false negative would skip a file holding a
+tombstone and resurrect deleted data.
+
+### Decision 1: the filter lives inside the SSTable file
+
+Chosen over a sidecar `.bloom` file. One file cannot desync from itself, and
+keeping two files in step across every crash, rename and future compaction is a
+crash-consistency problem we would have been inventing for ourselves. The cost is
+a format version bump, which is free today and expensive once real data exists —
+the same lesson already paid for with the kind byte and the varint direction.
+
+The footer grew `filterOffset` and `filterLength`, 44 bytes total. Worth noting:
+`version` sits immediately before `magic`, so it is always at `fileSize - 12`
+whatever the footer's size. A future reader could therefore read the version first
+and then choose how many footer bytes to parse. This build does not — with no
+version 1 files in existence there is nothing to be compatible with.
+
+### Decision 2: the hash, and getting it wrong
+
+Chosen: CRC32C, because it is in the JDK, is a single CPU instruction, and is
+already used here for checksums. Rejected: writing Murmur3 by hand.
+
+The first implementation ran CRC32C twice — once over the key, once over
+`SALT || key` — and packed the results into a 64-bit value, with Kirsch and
+Mitzenmacher double hashing deriving the k positions as `h1 + i*h2`.
+
+**It was wrong, and the test blessed it.** CRC is linear, so prepending fixed
+bytes leaves the key-dependent part of the result unchanged. That made
+`high XOR low` a *constant* for any given key length: exactly one distinct value
+across 20,000 random keys at every length tried. Double hashing was using the same
+32 bits twice.
+
+Measured cost of that mistake:
+
+| keys | today's fix | the shipped bug |
+| --- | --- | --- |
+| 100k, variable-length text | 0.78% | 0.625% |
+| 100k, fixed-width 8-byte binary | 0.80% | 1.47% |
+| 104,852 (bitCount lands on 2^20), 8-byte binary | 1.03% | **33.26%** |
+
+The last row is the one that matters. `bitCount` is `ceil(10n/64)*64`, and when it
+lands exactly on a power of two, `floorMod` keeps only the low bits; with dependent
+halves the probes collapse onto a handful of positions. **Nothing chooses n** — it
+is however many entries a memtable flush happens to contain. A filter answering
+"maybe" a third of the time is worse than no filter, because you pay the hash *and*
+the disk read.
+
+**But that 33.26% needs a caveat, found by two of my own measurements disagreeing.**
+A first version of the cliff test probed 104,852 consecutive absent keys and
+measured **0.76%** with the same broken hash, at the same n, while the standalone
+experiment probing 200,000 measured 33.26%. Neither was wrong. With the broken
+hash the bit positions depend on the low bits of the key, so **the error rate is
+not a rate** — each numeric range of absent keys behaves completely differently,
+and any single range is unrepresentative. 0.76% and 33% are both true, of different
+questions.
+
+That is a worse property than a high rate. A high rate is at least predictable;
+this is a filter whose usefulness depends on which keys you happen to ask about.
+The test therefore probes ten disjoint ranges and asserts the **worst** of them.
+As first written — one range — it passed with the broken hash and proved nothing,
+which is the second time in this milestone a test of mine has done that.
+
+**Fixed** by replacing both CRC passes with one CRC32C plus the splitmix64
+finalizer: three multiply-and-xor-shift lines that make every output bit depend on
+every input bit. Measured at parity with a SHA-256 control on every distribution
+tried, at every key count tried, on and off the cliff — and it is *faster* than the
+code it replaced, because it runs one CRC pass instead of two.
+
+### How the bug was found, and why not by me
+
+Two subagents were given opposing briefs — one to defend CRC32C, one to break it —
+and both were required to run real experiments and report numbers that damaged
+their own case. The agent assigned to *defend* it found the root cause. They then
+disagreed about the fix, and both were partly wrong: the attacker claimed no salt
+placement could help (appending it does fix the rate), the defender claimed the job
+was done by moving the salt (it does not address the 32-bit entropy floor). Every
+number above was re-measured here before being believed or acted on.
+
+### The honest record
+
+I reported **0.625%** as evidence the hash was fine. It was evidence of the defect.
+Two errors compounded:
+
+1. **0.625% is below the 0.819% theoretical rate, and I read that as good.** Theory
+   is a bound you approach, not beat. A result better than theory is a symptom.
+2. **Every key in the test was variable-length text** — the single family where the
+   length-dependent XOR constant accidentally decorrelates the halves. The correct
+   implementation measures 0.841% on those same keys. The test was sampling the one
+   favourable case and I generalised from it.
+
+The lesson is not "measure more". I did measure. It is that **a measurement needs a
+predicted value to be checked against**, and a result that beats the prediction
+deserves more suspicion than one that misses it.
+
+Also corrected: the comment over `h2 |= 1` claimed the filter "would silently get
+worse" without it. A mutation removed the line and nothing failed, so it was
+measured: with the fixed hash it makes no difference at all — 0.75% to 0.87% with
+and without, at 100k, at 1M, and at a power-of-two bit count. The line stays
+because it is free and conventional. It is a tuning habit, not an invariant, and
+the comment now says so. "Bugs live here" is for crash and concurrency hazards,
+not for tuning constants.
+
+### What the tests now pin
+
+The old test suite passed completely with the broken hash. Three tests were added
+that do not — verified by mutating `hash64` back to the broken version and
+confirming all three go red:
+
+- `theTwoHalvesOfTheHashAreIndependent` — tests the **mechanism**, not a rate:
+  `high XOR low` must take many distinct values. Fails instantly on the old hash.
+  This is the test that should have existed first.
+- `theRateHoldsForFixedWidthBinaryKeys` — ids, timestamps, composite keys. 1.47%
+  on the old hash against a 1% bar.
+- `theRateHoldsWhenTheBitCountLandsOnAPowerOfTwo` — pinned at n = 104,852, probing
+  ten disjoint ranges and asserting the worst. The single-range version of this
+  test passed with the broken hash; see the caveat above.
+
+The main rate threshold also went from 3% to 1%. The old bar was loose enough to
+pass everything above it.
+
+### Deferred, with triggers
+
+Two weaknesses remain and are recorded in `docs/deferred.md` rather than papered
+over: the hash still carries only 32 bits of entropy (481 collisions per 2M random
+keys, worth 0.02 points of FPR, matters above ~10M keys in one file), and CRC32C's
+linearity means collisions can be *constructed* — XORing `f1 76 ec 05 01` into any
+key leaves the hash unchanged, verified 20000/20000. Neither is fixable by salt
+placement or mixing; both need a different hash family. Neither is live for a
+single-tenant database, and neither can cause a wrong answer — only wasted reads.
+
+114 tests, up from 96.

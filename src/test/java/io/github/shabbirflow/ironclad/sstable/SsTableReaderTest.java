@@ -270,6 +270,100 @@ class SsTableReaderTest {
         }
     }
 
+    /**
+     * THE GATE TEST for 1.6. The whole milestone exists to make an absent key cost
+     * nothing, so the proof is a block-read counter that stays at zero.
+     *
+     * Catches: the filter not being consulted, consulted after the index search, or
+     * being so full of ones that it says "maybe" to everything.
+     */
+    @Test
+    void anAbsentKeyCostsNoBlockReadsAtAll() throws IOException {
+        writeNumberedKeys(5_000);
+
+        try (SsTableReader reader = SsTableReader.open(table())) {
+            int rejected = 0;
+            for (int i = 0; i < 1_000; i++) {
+                assertThat(reader.get(b("missing" + i))).isEqualTo(Lookup.NOT_IN_THIS_FILE);
+                rejected++;
+            }
+
+            // A handful of false positives are allowed and cost one read each; the
+            // claim is that the overwhelming majority cost none.
+            assertThat(reader.blockReads()).isLessThan(50);
+            assertThat(reader.filterRejections()).isGreaterThan(rejected - 50);
+        }
+    }
+
+    /** Catches: the filter wrongly rejecting keys that are really there. */
+    @Test
+    void everyPresentKeyIsStillFound() throws IOException {
+        writeNumberedKeys(5_000);
+
+        try (SsTableReader reader = SsTableReader.open(table())) {
+            for (int i = 0; i < 5_000; i++) {
+                Lookup found = reader.get(b(String.format("key%05d", i)));
+                assertThat(found).as("key " + i).isInstanceOf(Lookup.Found.class);
+                assertThat(s(((Lookup.Found) found).value())).isEqualTo("value-" + i);
+            }
+            assertThat(reader.filterRejections()).isZero();      // never rejected a real key
+        }
+    }
+
+    /**
+     * Catches: tombstone keys being left out of the filter. The filter would then
+     * reject a deleted key, the engine would skip this file, and an older file
+     * would answer with the value the tombstone exists to hide. Resurrection, one
+     * layer lower than milestone 1.5 fixed it.
+     */
+    @Test
+    void tombstonedKeysAreInTheFilterToo() throws IOException {
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            for (int i = 0; i < 500; i++) {
+                writer.add(b(String.format("key%05d", i)), b("v" + i));
+            }
+            writer.addTombstone(b("zzz-deleted"));
+            writer.finish();
+        }
+
+        try (SsTableReader reader = SsTableReader.open(table())) {
+            assertThat(reader.get(b("zzz-deleted"))).isEqualTo(Lookup.DELETED);
+            assertThat(reader.filterRejections()).isZero();
+        }
+    }
+
+    /** Catches: a filter whose offset or length is nonsense being trusted. */
+    @Test
+    void anImpossibleFilterOffsetIsRefused() throws IOException {
+        writeNumberedKeys(100);
+        // filterOffset is the third field of the footer: 8 + 4 bytes in.
+        overwriteLong(Files.size(table()) - SsTableFormat.FOOTER_BYTES + 12, Long.MAX_VALUE / 2);
+
+        assertThatExceptionOfType(IOException.class)
+                .isThrownBy(() -> SsTableReader.open(table()))
+                .withMessageContaining("bloom filter");
+    }
+
+    /** Catches: damage inside the filter block passing unnoticed. */
+    @Test
+    void aFlippedByteInTheFilterIsCaughtOnOpen() throws IOException {
+        writeNumberedKeys(1_000);
+        ByteBuffer footer = readFooter();
+        long filterOffset = footer.getLong(8 + 4);
+
+        flipByte(filterOffset + 8);
+
+        assertThatExceptionOfType(IOException.class)
+                .isThrownBy(() -> SsTableReader.open(table()))
+                .withMessageContaining("checksum");
+    }
+
+    private ByteBuffer readFooter() throws IOException {
+        byte[] file = Files.readAllBytes(table());
+        return ByteBuffer.wrap(file, file.length - SsTableFormat.FOOTER_BYTES,
+                SsTableFormat.FOOTER_BYTES).slice();
+    }
+
     private void overwriteInt(long index, int value) throws IOException {
         try (FileChannel channel = FileChannel.open(table(), StandardOpenOption.WRITE)) {
             channel.write(ByteBuffer.allocate(4).putInt(value).flip(), index);

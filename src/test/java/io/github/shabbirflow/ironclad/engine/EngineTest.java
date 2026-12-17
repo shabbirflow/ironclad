@@ -295,6 +295,47 @@ class EngineTest {
         }
     }
 
+    /**
+     * THE GATE TEST for 1.6, at the level that matters: the engine, with many
+     * files. Before bloom filters an absent key cost one block read per file, so
+     * 500 misses across 8 files meant 4,000 reads. Now it should be near zero.
+     *
+     * Catches: filters not reaching the engine's read path at all, since every
+     * other test here would still pass without them.
+     */
+    @Test
+    void absentKeysCostAlmostNoReadsEvenWithManyFiles() throws IOException {
+        try (Engine engine = Engine.open(directory)) {
+            for (int file = 0; file < 8; file++) {
+                for (int i = 0; i < 200; i++) {
+                    engine.put(b("key-" + file + "-" + i), b("v"));
+                }
+                engine.flush();
+            }
+            assertThat(engine.tableCount()).isEqualTo(8);
+
+            // The absent keys must sort ABOVE every file's range. A key that sorts
+            // BELOW it is rejected by the index's bounds check for free, with or
+            // without a filter -- the first version of this test used "absent-N",
+            // which sorts before "key-...", so it passed even with the filter
+            // removed entirely. A key above the range makes every file read its
+            // last block, which is the real worst case: 8 reads per miss.
+            long readsBefore = engine.blockReads();
+            for (int i = 0; i < 500; i++) {
+                assertThat(engine.get(b("zzz-" + i))).isNull();
+            }
+            long readsForMisses = engine.blockReads() - readsBefore;
+
+            // Without filters this is 8 * 500 = 4000.
+            assertThat(readsForMisses).isLessThan(100);
+
+            // And present keys still cost the usual one read each.
+            long before = engine.blockReads();
+            assertThat(s(engine.get(b("key-0-5")))).isEqualTo("v");
+            assertThat(engine.blockReads() - before).isEqualTo(1);
+        }
+    }
+
     /** Catches: a restart losing whatever the last flush plus the live log held together. */
     @Test
     void everythingSurvivesARestartHalfwayThroughTheWriteLoad() throws IOException {
