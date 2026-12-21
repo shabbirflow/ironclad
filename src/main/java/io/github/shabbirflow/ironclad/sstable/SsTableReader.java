@@ -28,6 +28,10 @@ public final class SsTableReader implements Closeable {
     private record IndexRow(byte[] firstKey, long offset, int length) {}
 
     private final FileChannel channel;
+
+    /** Kept so compaction can name, replace and delete this file. */
+    private final Path path;
+
     private final long fileBytes;
 
     /** Parsed once at open. Rows are variable length, so they cannot be searched in place. */
@@ -47,9 +51,10 @@ public final class SsTableReader implements Closeable {
     /** Counts lookups the filter answered alone, so a test can prove it is working. */
     private long filterRejections;
 
-    private SsTableReader(FileChannel channel, long fileBytes, IndexRow[] index,
+    private SsTableReader(FileChannel channel, Path path, long fileBytes, IndexRow[] index,
                           BloomFilter filter, long entryCount) {
         this.channel = channel;
+        this.path = path;
         this.fileBytes = fileBytes;
         this.index = index;
         this.filter = filter;
@@ -119,7 +124,7 @@ public final class SsTableReader implements Closeable {
             // Three reads to open, whatever the file's size: footer, index, filter.
             // All three then live in RAM for as long as the reader is open, so a
             // lookup costs at most one more.
-            return new SsTableReader(channel, fileBytes, index, filter, entryCount);
+            return new SsTableReader(channel, path, fileBytes, index, filter, entryCount);
         } catch (IOException | RuntimeException e) {
             channel.close();        // do not leak a handle when open fails
             throw e;
@@ -338,6 +343,85 @@ public final class SsTableReader implements Closeable {
 
     public long fileBytes() {
         return fileBytes;
+    }
+
+    public Path path() {
+        return path;
+    }
+
+    /**
+     * A sequential walk over every entry in the file, in key order. Compaction
+     * merges several of these; milestone 1.8's range scans will use the same thing.
+     *
+     * Not an Iterator: reading touches the disk, so every step can throw IOException,
+     * which Iterator.next() is not allowed to do. A cursor with an explicit advance()
+     * keeps the checked exception where it belongs instead of wrapping it.
+     */
+    public Cursor cursor() throws IOException {
+        return new Cursor();
+    }
+
+    public final class Cursor {
+
+        private int row = -1;              // which block we are inside
+        private ByteBuffer block;
+        private int entriesEnd;            // where this block's entries stop, before its crc
+
+        private byte[] key;                // null once the file is exhausted
+        private byte kind;
+        private byte[] value;              // null for a tombstone
+
+        private Cursor() throws IOException {
+            advance();                     // start positioned on the first entry
+        }
+
+        /** False once the file is exhausted. */
+        public boolean hasEntry() {
+            return key != null;
+        }
+
+        public byte[] key() {
+            return key;
+        }
+
+        public boolean isTombstone() {
+            return kind == SsTableFormat.KIND_TOMBSTONE;
+        }
+
+        /** The value, or null when this entry is a tombstone. */
+        public byte[] value() {
+            return value;
+        }
+
+        /**
+         * Moves to the next entry, crossing into the next block when this one runs
+         * out. One block read per block, so a full scan of the file costs exactly
+         * blockCount reads however many entries it holds.
+         */
+        public void advance() throws IOException {
+            // A while, not an if: it has to keep walking if a block were ever empty,
+            // and it is also what moves onto the first block at construction.
+            while (block == null || block.position() >= entriesEnd) {
+                row++;
+                if (row >= index.length) {
+                    key = null;            // exhausted; hasEntry() now false
+                    value = null;
+                    block = null;
+                    return;
+                }
+                block = readBlock(index[row]);
+                entriesEnd = index[row].length() - SsTableFormat.CHECKSUM_BYTES;
+            }
+
+            kind = block.get();
+            key = new byte[Varints.get(block)];
+            block.get(key);
+            // A tombstone has no value section at all, so there is nothing to read.
+            value = isTombstone() ? null : new byte[Varints.get(block)];
+            if (value != null) {
+                block.get(value);
+            }
+        }
     }
 
     /** How many blocks have been read since opening: one per lookup, by design. */

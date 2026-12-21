@@ -19,10 +19,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
-import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -66,10 +66,16 @@ public final class Engine implements Closeable {
     private WalWriter log;
 
     /**
-     * Newest first. The read path walks this in iteration order, so "newest first"
-     * is not a convention to remember — it is the data structure.
+     * Newest first, so index 0 is the newest file. The read path walks this in
+     * iteration order, so "newest first" is not a convention to remember — it is
+     * the data structure.
+     *
+     * Was an ArrayDeque until 1.7, on the argument that compaction would remove
+     * from the old end. That argument was wrong: compaction removes a contiguous
+     * run from the MIDDLE and inserts one file in its place, which a deque cannot
+     * do at all. A list it is.
      */
-    private final Deque<SsTableReader> tables = new ArrayDeque<>();
+    private final List<SsTableReader> tables = new ArrayList<>();
 
     /** The number the next flush will use; one past the highest on disk. */
     private int nextTableNumber = 1;
@@ -77,14 +83,22 @@ public final class Engine implements Closeable {
     /** What recovery found on open, kept so tests and the CLI can report it. */
     private RecoveryResult recovery;
 
-    private Engine(Path directory, long flushThresholdBytes) {
+    private Engine(Path directory, long flushThresholdBytes, boolean autoCompact) {
         this.directory = directory;
         this.logPath = directory.resolve(LOG_NAME);
         this.flushThresholdBytes = flushThresholdBytes;
+        this.autoCompact = autoCompact;
     }
+
+    /** Whether a flush may trigger a compaction. Only tests turn this off. */
+    private final boolean autoCompact;
 
     public static Engine open(Path directory) throws IOException {
         return open(directory, DEFAULT_FLUSH_THRESHOLD_BYTES);
+    }
+
+    public static Engine open(Path directory, long flushThresholdBytes) throws IOException {
+        return open(directory, flushThresholdBytes, true);
     }
 
     /**
@@ -92,9 +106,10 @@ public final class Engine implements Closeable {
      * files on disk are the older half of the truth and the log is the newer half,
      * so the files are opened first and the log replayed on top of them.
      */
-    public static Engine open(Path directory, long flushThresholdBytes) throws IOException {
+    public static Engine open(Path directory, long flushThresholdBytes, boolean autoCompact)
+            throws IOException {
         Files.createDirectories(directory);
-        Engine engine = new Engine(directory, flushThresholdBytes);
+        Engine engine = new Engine(directory, flushThresholdBytes, autoCompact);
         engine.openExistingTables();
         engine.recovery = WalReader.replay(engine.logPath, engine.memtable);
         // Opened after replay, not before: replay truncates a torn tail, and a
@@ -132,7 +147,7 @@ public final class Engine implements Closeable {
 
         published.sort(Comparator.comparing(path -> path.getFileName().toString()));
         for (Path table : published) {
-            tables.addFirst(SsTableReader.open(table));     // ends up newest-first
+            tables.add(0, SsTableReader.open(table));        // ends up newest-first
         }
 
         if (!published.isEmpty()) {
@@ -238,7 +253,7 @@ public final class Engine implements Closeable {
 
         // 3. Open the reader before the log goes. If opening fails, the records are
         //    still in the log and the next start replays them.
-        tables.addFirst(SsTableReader.open(published));
+        tables.add(0, SsTableReader.open(published));
         nextTableNumber++;
 
         // 4. Now, and only now, every record in the log is also in a durable file,
@@ -257,7 +272,166 @@ public final class Engine implements Closeable {
         //    deleted and is not in the new file either. Concurrency needs the
         //    memtable frozen and a new log opened *before* step 1.
         memtable = new Memtable();
+
+        // A flush is the only thing that creates files, so it is the only moment
+        // the file layout can have become worth compacting.
+        if (autoCompact) {
+            compact();
+        }
+
         return Optional.of(info);
+    }
+
+    /**
+     * Merges a run of similarly sized files into one, if the policy finds a run
+     * worth merging. Returns what was written, or empty when nothing was done.
+     *
+     * Invariant: the merged file answers every read identically to the files it
+     * replaced, and a tombstone is dropped only when no file outside the run could
+     * still hold that key.
+     */
+    public Optional<SsTableInfo> compact() throws IOException {
+        // The policy thinks in age order, oldest first; `tables` is newest first.
+        List<SsTableReader> oldestFirst = new ArrayList<>(tables);
+        Collections.reverse(oldestFirst);
+
+        long[] sizes = new long[oldestFirst.size()];
+        for (int i = 0; i < sizes.length; i++) {
+            sizes[i] = oldestFirst.get(i).fileBytes();
+        }
+
+        Optional<CompactionPolicy.Run> planned = CompactionPolicy.plan(sizes);
+        if (planned.isEmpty()) {
+            return Optional.empty();
+        }
+        CompactionPolicy.Run run = planned.get();
+        List<SsTableReader> inputs = new ArrayList<>(oldestFirst.subList(run.from(), run.to()));
+
+        // Bugs live here, and this is the subtle line of the milestone. A tombstone
+        // may only be dropped when the run starts at the OLDEST file, because only
+        // then is there nothing older left to hold the value the tombstone hides.
+        // Drop it with an older file still present and the next read falls through
+        // to that file and resurrects the key.
+        boolean mayDropTombstones = run.from() == 0;
+
+        // The output takes the oldest input's NAME. That is what makes the crash
+        // window safe: between publishing the output and deleting the other inputs,
+        // every surviving input is NEWER than the output and holds the same or a
+        // newer version of every key it contains, so a read in that window gets the
+        // same answer either way. Name it after the newest input instead and the
+        // output would shadow files that are actually newer than its contents.
+        Path published = inputs.get(0).path();
+        Path temporary = directory.resolve(published.getFileName() + TEMP_SUFFIX);
+
+        SsTableInfo info = merge(inputs, temporary, mayDropTombstones);
+
+        // Every input reader closes BEFORE the file operations. Windows refuses to
+        // replace or delete a file that still has an open handle, so leaving them
+        // open would make the move below fail with AccessDeniedException. Safe only
+        // because the engine is single threaded: no read can arrive between closing
+        // these and installing the merged reader below.
+        for (SsTableReader input : inputs) {
+            input.close();
+        }
+
+        // Atomic replace: the oldest input's name now points at the merged file,
+        // and no reader can ever observe a half-written one.
+        Files.move(temporary, published,
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        for (int i = 1; i < inputs.size(); i++) {
+            Files.deleteIfExists(inputs.get(i).path());     // the run's other files
+        }
+        syncDirectory();
+
+        SsTableReader merged = SsTableReader.open(published);
+
+        // Rebuild the age ordering with the run replaced by its single output.
+        List<SsTableReader> rebuilt = new ArrayList<>();
+        for (int i = 0; i < oldestFirst.size(); i++) {
+            if (i == run.from()) {
+                rebuilt.add(merged);                 // the output sits where the run began
+            }
+            if (i >= run.from() && i < run.to()) {
+                continue;                            // the inputs are gone
+            }
+            rebuilt.add(oldestFirst.get(i));
+        }
+        tables.clear();
+        for (int i = rebuilt.size() - 1; i >= 0; i--) {
+            tables.add(rebuilt.get(i));              // back to newest first
+        }
+
+        return Optional.of(info);
+    }
+
+    /**
+     * Streams several sorted files into one sorted file, newest version of each key
+     * winning.
+     *
+     * No sorting happens. Every input is already in key order and the output must
+     * be in key order, so this walks all of them in lockstep and repeatedly takes
+     * the smallest key on offer. That is why a merge works on files far larger than
+     * memory: one entry from each file is in RAM at a time.
+     */
+    private static SsTableInfo merge(List<SsTableReader> inputs, Path path,
+                                     boolean mayDropTombstones) throws IOException {
+        // Cursors in NEWEST-FIRST order, so when several files hold the same key the
+        // earliest cursor in this array is by construction the authority.
+        SsTableReader.Cursor[] cursors = new SsTableReader.Cursor[inputs.size()];
+        for (int i = 0; i < cursors.length; i++) {
+            cursors[i] = inputs.get(inputs.size() - 1 - i).cursor();
+        }
+
+        try (SsTableWriter writer = SsTableWriter.create(path)) {
+            while (true) {
+                // The smallest key any cursor is sitting on. A linear scan rather
+                // than a heap: the policy merges a handful of files, so k is tiny
+                // and a heap would cost more in complexity than it saves in work.
+                byte[] smallest = null;
+                for (SsTableReader.Cursor cursor : cursors) {
+                    if (cursor.hasEntry()
+                            && (smallest == null
+                                || Arrays.compareUnsigned(cursor.key(), smallest) < 0)) {
+                        smallest = cursor.key();
+                    }
+                }
+                if (smallest == null) {
+                    break;                          // every cursor exhausted
+                }
+
+                // The first cursor holding this key is the newest file that has it,
+                // so its version is the answer. Every other cursor on the same key
+                // is holding an older version and gets skipped.
+                SsTableReader.Cursor winner = null;
+                for (SsTableReader.Cursor cursor : cursors) {
+                    if (cursor.hasEntry() && Arrays.equals(cursor.key(), smallest)) {
+                        if (winner == null) {
+                            winner = cursor;
+                        }
+                    }
+                }
+
+                if (winner.isTombstone()) {
+                    // Keeping it is always safe; dropping it is only safe when
+                    // nothing older than this run exists. See the caller.
+                    if (!mayDropTombstones) {
+                        writer.addTombstone(smallest);
+                    }
+                } else {
+                    writer.add(smallest, winner.value());
+                }
+
+                // Advance past this key everywhere, including the losers, so the
+                // next round sees genuinely new keys. Collected first because
+                // advancing changes what key() returns.
+                for (SsTableReader.Cursor cursor : cursors) {
+                    if (cursor.hasEntry() && Arrays.equals(cursor.key(), smallest)) {
+                        cursor.advance();
+                    }
+                }
+            }
+            return writer.finish();
+        }
     }
 
     /**

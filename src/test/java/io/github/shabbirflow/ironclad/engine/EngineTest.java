@@ -305,7 +305,10 @@ class EngineTest {
      */
     @Test
     void absentKeysCostAlmostNoReadsEvenWithManyFiles() throws IOException {
-        try (Engine engine = Engine.open(directory)) {
+        // autoCompact off: this test is about one filter per file, so it needs the
+        // eight files to still be there. With compaction on they merge into two and
+        // the test measures something else entirely.
+        try (Engine engine = Engine.open(directory, Engine.DEFAULT_FLUSH_THRESHOLD_BYTES, false)) {
             for (int file = 0; file < 8; file++) {
                 for (int i = 0; i < 200; i++) {
                     engine.put(b("key-" + file + "-" + i), b("v"));

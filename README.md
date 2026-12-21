@@ -23,6 +23,11 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
 
 ## What works today
 
+- **Compaction** — files of similar size are merged into one, newest version of
+  each key winning, so repeated writes stop accumulating and deleted data finally
+  leaves the disk. Size-tiered, over a run of files **contiguous in age** — which is
+  a correctness requirement, not tidiness, and the merged file takes its oldest
+  input's name so a crash mid-merge cannot produce a stale read.
 - **Bloom filters** — a bitmap per file that answers "definitely not here" or
   "maybe", so a lookup for an absent key skips the file with **no disk read at
   all**. It can only err by saying "maybe" about a key that is absent, which wastes
@@ -52,7 +57,7 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-114 tests, run on every push. Several of them have been
+133 tests, run on every push. Several of them have been
 [mutation-checked](DECISIONS.md) by deliberately breaking the code to confirm the
 tests notice.
 
@@ -101,13 +106,14 @@ get("user:42")
 
 Each file is asked only after its bloom filter says "maybe", so most of those steps
 cost nothing. Deletes work by shadowing, not by erasure: the old value is still on
-the disk and is simply unreachable. That is forced by the format — an SSTable is immutable, so
+the disk and is simply unreachable — until a compaction that includes the oldest
+file rewrites it away, which is the only moment a delete can safely free space. That is forced by the format — an SSTable is immutable, so
 a delete has nowhere to go but a newer file.
 
 ## Running it
 
 ```bash
-./gradlew test          # 114 tests
+./gradlew test          # 133 tests
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
 ```
