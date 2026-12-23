@@ -2,6 +2,7 @@ package io.github.shabbirflow.ironclad.storage;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -147,5 +148,66 @@ class MemtableTest {
         memtable.delete(b("k"));          // a delete alone is still something to flush
 
         assertThat(memtable.isEmpty()).isFalse();
+    }
+
+    // ---- milestone 1.8: the memtable as a merge source ----
+
+    /** Drives a cursor to the end, rendering each entry as "key=value" or "key=TOMB". */
+    private static List<String> drain(EntryCursor cursor) throws IOException {
+        List<String> out = new ArrayList<>();
+        while (cursor.hasEntry()) {
+            out.add(s(cursor.key()) + "=" + (cursor.isTombstone() ? "TOMB" : s(cursor.value())));
+            cursor.advance();
+        }
+        return out;
+    }
+
+    /**
+     * Catches: the start key being ignored, and -- the one that matters -- the
+     * adapter dropping tombstones. The memtable must REPORT a delete, so the merge
+     * can let it beat the older value still sitting in a file.
+     */
+    @Test
+    void aCursorStartsAtTheGivenKeyAndReportsTombstones() throws IOException {
+        Memtable memtable = new Memtable();
+        memtable.put(b("apple"), b("1"));
+        memtable.put(b("banana"), b("2"));
+        memtable.put(b("cherry"), b("3"));
+        memtable.put(b("date"), b("4"));
+        memtable.delete(b("cherry"));
+
+        assertThat(drain(memtable.cursor(b("b")))).containsExactly("banana=2", "cherry=TOMB", "date=4");
+    }
+
+    /**
+     * Catches: the Iterator-shaped bug. An adapter whose key() called next() on the
+     * underlying iterator would move forward on every look, and the merge looks at
+     * each source's key up to four times per round before advancing it.
+     */
+    @Test
+    void aCursorCanBeReadRepeatedlyBeforeItAdvances() throws IOException {
+        Memtable memtable = new Memtable();
+        memtable.put(b("a"), b("1"));
+        memtable.put(b("b"), b("2"));
+
+        EntryCursor cursor = memtable.cursor(null);
+        assertThat(s(cursor.key())).isEqualTo("a");
+        assertThat(s(cursor.key())).isEqualTo("a");          // looking again does not move it
+        assertThat(s(cursor.value())).isEqualTo("1");
+        assertThat(s(cursor.value())).isEqualTo("1");
+        assertThat(cursor.isTombstone()).isFalse();
+
+        cursor.advance();                                     // only this moves it
+        assertThat(s(cursor.key())).isEqualTo("b");
+    }
+
+    /** Catches: an empty memtable, or a start past every key, reporting an entry. */
+    @Test
+    void aCursorWithNothingToShowHasNoEntry() throws IOException {
+        Memtable memtable = new Memtable();
+        assertThat(memtable.cursor(null).hasEntry()).isFalse();
+
+        memtable.put(b("apple"), b("1"));
+        assertThat(memtable.cursor(b("zzz")).hasEntry()).isFalse();
     }
 }

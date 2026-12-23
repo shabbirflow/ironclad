@@ -131,17 +131,37 @@ public final class SkipList<V> implements Iterable<SkipList.Entry<V>> {
         return predecessors;
     }
 
-    /** The value for this key, or null when the key is not in the list. */
-    public V get(byte[] key) {
+    /**
+     * The first node whose key is >= the target, or null when every key is smaller.
+     * A null target means the very first node, so callers can say "from the start".
+     *
+     * This is the same descent as findPredecessors, kept rather than thrown away.
+     * get() wants it to check for an exact match; a range scan wants it as the
+     * place to start walking. One loop, two callers.
+     */
+    private Node<V> firstAtOrAfter(byte[] key) {
+        if (key == null) {
+            return head.next[0];
+        }
         Node<V> current = head;
         for (int lane = height - 1; lane >= 0; lane--) {
+            // Step right while the NEXT key is still smaller: never move onto a node
+            // at or past the target, so current stays strictly before it.
             while (current.next[lane] != null && compare(current.next[lane].key, key) < 0) {
                 current = current.next[lane];
             }
+            // Dropping a lane does not move sideways; it reads a finer pointer of
+            // the node we are already standing on.
         }
-        // current is now the last node before the key; the key itself, if present,
-        // is the very next node in lane 0.
-        Node<V> candidate = current.next[0];
+        // current is the last node strictly before the target, so the first node at
+        // or after it is the very next one in lane 0.
+        return current.next[0];
+    }
+
+    /** The value for this key, or null when the key is not in the list. */
+    public V get(byte[] key) {
+        Node<V> candidate = firstAtOrAfter(key);
+        // firstAtOrAfter only promises >=; get needs exactly ==.
         return candidate != null && compare(candidate.key, key) == 0 ? candidate.value : null;
     }
 
@@ -244,8 +264,18 @@ public final class SkipList<V> implements Iterable<SkipList.Entry<V>> {
      */
     @Override
     public Iterator<Entry<V>> iterator() {
+        return iterator(null);
+    }
+
+    /**
+     * Walks ascending from the first key >= from. A null from starts at the
+     * beginning, which is what makes this the single implementation behind both
+     * iterator() and a bounded range scan.
+     */
+    public Iterator<Entry<V>> iterator(byte[] from) {
         return new Iterator<>() {
-            private Node<V> next = head.next[0];
+            // The descent runs once, here; every step after it is a lane-0 hop.
+            private Node<V> next = firstAtOrAfter(from);
 
             @Override
             public boolean hasNext() {

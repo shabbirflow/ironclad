@@ -19,10 +19,16 @@ production software; it is a learning project with production discipline.
 Transactions and the Hermitage isolation suite are deliberately deferred: Raft
 needs a state machine, not MVCC, and the headline result does not depend on them.
 Versioned keys come first anyway, because changing the key encoding later would
-make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
+make every file on disk unreadable.
 
 ## What works today
 
+- **Range scans** — `scan(from, to)` returns every live key in the range, in order,
+  merged across the memtable and every file. It seeks straight to `from` with a
+  binary search over each file's index, stops at `to`, and holds one entry per
+  source in memory, so a scan never needs the range to fit in RAM. Compaction and
+  scans share one merge, because "newest version wins" is the rule most dangerous to
+  implement twice. Writing during a scan fails fast instead of returning a mixture.
 - **Compaction** — files of similar size are merged into one, newest version of
   each key winning, so repeated writes stop accumulating and deleted data finally
   leaves the disk. Size-tiered, over a run of files **contiguous in age** — which is
@@ -33,7 +39,8 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
   all**. It can only err by saying "maybe" about a key that is absent, which wastes
   one read and still returns the right answer; a false negative is structurally
   impossible, because bits are only ever set. The first hash shipped with a real
-  bug and the test blessed it — [DECISIONS.md](DECISIONS.md) has the autopsy.
+  bug and the test blessed it: CRC32C is linear, so salting the front of the key
+  gave two hashes that always differed by the same constant.
 - **The engine** — `put`, `get` and `delete` over the log, the memtable and a
   stack of immutable files. A read checks the memtable, then the files newest to
   oldest, and **a tombstone stops the search**, so a deleted key reads as absent
@@ -41,15 +48,14 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
   by atomic rename and only then drops the log, because replaying records that are
   already in a file changes no answer while losing them changes everything.
 - **Skip-list memtable** — written by hand rather than using
-  `ConcurrentSkipListMap`, then benchmarked against it with JMH. It loses, and
-  [DECISIONS.md](DECISIONS.md) explains why: our node holds its tower in a
-  separate array, so every hop costs two dereferences instead of one.
+  `ConcurrentSkipListMap`, then benchmarked against it with JMH. It loses,
+  because our node holds its tower in a separate array, so every hop costs two dereferences instead of one.
 - **Write-ahead log** — records framed with a length and a CRC32C, `fsync` before
   any write is acknowledged, and recovery that replays the longest intact prefix
   and truncates whatever a crash left behind. A torn tail is told apart from
   corruption, because they mean different things.
 - **SSTable writer** — a hand-designed immutable file format: ~4 KB data blocks,
-  a checksum per block, a sparse index of one row per block, and a 32-byte footer
+  a checksum per block, a sparse index of one row per block, and a 44-byte footer
   whose magic bytes are written last, so their presence proves the file is
   complete.
 - **Maelstrom client** — the node speaks Jepsen's
@@ -57,8 +63,7 @@ make every file on disk unreadable. See [DECISIONS.md](DECISIONS.md).
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-133 tests, run on every push. Several of them have been
-[mutation-checked](DECISIONS.md) by deliberately breaking the code to confirm the
+168 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
 tests notice.
 
 ## The file formats
@@ -113,7 +118,7 @@ a delete has nowhere to go but a newer file.
 ## Running it
 
 ```bash
-./gradlew test          # 133 tests
+./gradlew test          # 168 tests
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
 ```
@@ -123,23 +128,11 @@ the code is built natively:
 
 ```bash
 ~/maelstrom/maelstrom test -w echo \
-  --bin /mnt/c/Users/shabb/dev/ironclad/build/install/ironclad/bin/ironclad \
+  --bin /mnt/c/path/to/ironclad/build/install/ironclad/bin/ironclad \
   --node-count 1 --time-limit 5
 ```
 
 **Requirements:** JDK 21+. For Maelstrom: WSL2 with a JDK, graphviz and gnuplot.
-
-## The documents are the point
-
-- **[DECISIONS.md](DECISIONS.md)** — every design decision, what was rejected, and
-  what was measured. It includes the things that turned out to be wrong: an
-  allocation theory the GC profiler killed, a checksum argument that no test could
-  actually support, and a benchmark run where the machine swung 7× between
-  measurements.
-- **[docs/questions.md](docs/questions.md)** — the questions asked while building
-  it, answered.
-- **[docs/deferred.md](docs/deferred.md)** — simpler choices made on purpose, each
-  with the trigger that should bring it back.
 
 ## Built on
 

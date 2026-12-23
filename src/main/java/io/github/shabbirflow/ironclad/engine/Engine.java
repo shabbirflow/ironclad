@@ -4,7 +4,9 @@ import io.github.shabbirflow.ironclad.sstable.Lookup;
 import io.github.shabbirflow.ironclad.sstable.SsTableInfo;
 import io.github.shabbirflow.ironclad.sstable.SsTableReader;
 import io.github.shabbirflow.ironclad.sstable.SsTableWriter;
+import io.github.shabbirflow.ironclad.storage.EntryCursor;
 import io.github.shabbirflow.ironclad.storage.Memtable;
+import io.github.shabbirflow.ironclad.storage.MergingCursor;
 import io.github.shabbirflow.ironclad.storage.StoredValue;
 import io.github.shabbirflow.ironclad.wal.RecoveryResult;
 import io.github.shabbirflow.ironclad.wal.WalReader;
@@ -20,7 +22,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -92,6 +93,17 @@ public final class Engine implements Closeable {
 
     /** Whether a flush may trigger a compaction. Only tests turn this off. */
     private final boolean autoCompact;
+
+    // Bumped by every change an open Scan could trip over: put, delete, a flush that
+    // writes, a compaction that merges. Each Scan remembers the value it started with
+    // and compares on every advance().
+    //
+    // Java Memory Model: a plain int, not volatile, and the comparison is not
+    // synchronisation. Across threads there is no happens-before edge, so a writer's
+    // bump may never become visible to the scanning thread. This detects
+    // single-threaded misuse on a best-effort basis -- exactly what ArrayList's
+    // modCount does -- and guarantees nothing the day there are threads.
+    private int modificationCount;
 
     public static Engine open(Path directory) throws IOException {
         return open(directory, DEFAULT_FLUSH_THRESHOLD_BYTES);
@@ -165,6 +177,7 @@ public final class Engine implements Closeable {
         Objects.requireNonNull(value, "value");
         log.append(new WalRecord.Put(key, value));
         memtable.put(key, value);
+        modificationCount++;                      // the memtable an open scan is reading just changed
         flushIfFull();
     }
 
@@ -177,6 +190,7 @@ public final class Engine implements Closeable {
         Objects.requireNonNull(key, "key");
         log.append(new WalRecord.Delete(key));
         memtable.delete(key);
+        modificationCount++;                      // same: a delete is a write
         flushIfFull();
     }
 
@@ -220,6 +234,35 @@ public final class Engine implements Closeable {
         return null;        // nowhere at all
     }
 
+    /**
+     * Every live key in [from, to), ascending. A null from starts at the first key;
+     * a null to runs to the last. Deleted keys are never returned, and the newest
+     * version of every key wins, wherever it lives.
+     *
+     * Lazy: the scan reads only as it is driven and holds one entry per source in
+     * memory, so scanning the whole database costs constant memory.
+     *
+     * Writing to the engine while a scan is open -- put, delete, a flush, a
+     * compaction -- makes that scan's next advance() throw
+     * ConcurrentModificationException. Start a new scan to see the new state.
+     */
+    public Scan scan(byte[] from, byte[] to) throws IOException {
+        // Newest first, because MergingCursor's order IS age. The memtable holds the
+        // most recent writes of all, so it goes first; `tables` is already newest to
+        // oldest. Bugs live here: get this order wrong and overwritten keys read stale.
+        List<EntryCursor> newestFirst = new ArrayList<>(tables.size() + 1);
+        newestFirst.add(memtable.cursor(from));
+        for (SsTableReader table : tables) {
+            newestFirst.add(table.cursor(from));     // seeks: one block read, not a walk from the start
+        }
+        return new Scan(this, new MergingCursor(newestFirst), to);
+    }
+
+    /** Package-private: only Scan needs it, to notice a write that happened under it. */
+    int modificationCount() {
+        return modificationCount;
+    }
+
     private void flushIfFull() throws IOException {
         if (memtable.sizeInBytes() >= flushThresholdBytes) {
             flush();
@@ -234,8 +277,11 @@ public final class Engine implements Closeable {
      */
     public Optional<SsTableInfo> flush() throws IOException {
         if (memtable.isEmpty()) {
-            return Optional.empty();
+            return Optional.empty();              // nothing changes, so open scans stay valid
         }
+        // Counted before the work, not after: if the flush fails halfway, the state is
+        // already not what an open scan started from.
+        modificationCount++;
 
         Path published = directory.resolve(String.format(TABLE_FORMAT, nextTableNumber));
         Path temporary = directory.resolve(published.getFileName() + TEMP_SUFFIX);
@@ -302,8 +348,10 @@ public final class Engine implements Closeable {
 
         Optional<CompactionPolicy.Run> planned = CompactionPolicy.plan(sizes);
         if (planned.isEmpty()) {
-            return Optional.empty();
+            return Optional.empty();              // nothing merged, so open scans stay valid
         }
+        // About to close and delete files that open scans hold cursors into.
+        modificationCount++;
         CompactionPolicy.Run run = planned.get();
         List<SsTableReader> inputs = new ArrayList<>(oldestFirst.subList(run.from(), run.to()));
 
@@ -368,67 +416,31 @@ public final class Engine implements Closeable {
      * Streams several sorted files into one sorted file, newest version of each key
      * winning.
      *
-     * No sorting happens. Every input is already in key order and the output must
-     * be in key order, so this walks all of them in lockstep and repeatedly takes
-     * the smallest key on offer. That is why a merge works on files far larger than
-     * memory: one entry from each file is in RAM at a time.
+     * The merging itself lives in MergingCursor, shared with range scans. What stays
+     * here is the one thing only compaction knows: what to do with a tombstone.
      */
     private static SsTableInfo merge(List<SsTableReader> inputs, Path path,
                                      boolean mayDropTombstones) throws IOException {
-        // Cursors in NEWEST-FIRST order, so when several files hold the same key the
-        // earliest cursor in this array is by construction the authority.
-        SsTableReader.Cursor[] cursors = new SsTableReader.Cursor[inputs.size()];
-        for (int i = 0; i < cursors.length; i++) {
-            cursors[i] = inputs.get(inputs.size() - 1 - i).cursor();
+        // inputs arrive oldest first; MergingCursor needs newest first, because its
+        // array order is the only thing that decides who wins a duplicate key.
+        List<EntryCursor> newestFirst = new ArrayList<>(inputs.size());
+        for (int i = inputs.size() - 1; i >= 0; i--) {
+            newestFirst.add(inputs.get(i).cursor());
         }
+        MergingCursor merged = new MergingCursor(newestFirst);
 
         try (SsTableWriter writer = SsTableWriter.create(path)) {
-            while (true) {
-                // The smallest key any cursor is sitting on. A linear scan rather
-                // than a heap: the policy merges a handful of files, so k is tiny
-                // and a heap would cost more in complexity than it saves in work.
-                byte[] smallest = null;
-                for (SsTableReader.Cursor cursor : cursors) {
-                    if (cursor.hasEntry()
-                            && (smallest == null
-                                || Arrays.compareUnsigned(cursor.key(), smallest) < 0)) {
-                        smallest = cursor.key();
-                    }
-                }
-                if (smallest == null) {
-                    break;                          // every cursor exhausted
-                }
-
-                // The first cursor holding this key is the newest file that has it,
-                // so its version is the answer. Every other cursor on the same key
-                // is holding an older version and gets skipped.
-                SsTableReader.Cursor winner = null;
-                for (SsTableReader.Cursor cursor : cursors) {
-                    if (cursor.hasEntry() && Arrays.equals(cursor.key(), smallest)) {
-                        if (winner == null) {
-                            winner = cursor;
-                        }
-                    }
-                }
-
-                if (winner.isTombstone()) {
+            while (merged.hasEntry()) {
+                if (merged.isTombstone()) {
                     // Keeping it is always safe; dropping it is only safe when
                     // nothing older than this run exists. See the caller.
                     if (!mayDropTombstones) {
-                        writer.addTombstone(smallest);
+                        writer.addTombstone(merged.key());
                     }
                 } else {
-                    writer.add(smallest, winner.value());
+                    writer.add(merged.key(), merged.value());
                 }
-
-                // Advance past this key everywhere, including the losers, so the
-                // next round sees genuinely new keys. Collected first because
-                // advancing changes what key() returns.
-                for (SsTableReader.Cursor cursor : cursors) {
-                    if (cursor.hasEntry() && Arrays.equals(cursor.key(), smallest)) {
-                        cursor.advance();
-                    }
-                }
+                merged.advance();
             }
             return writer.finish();
         }
@@ -442,7 +454,7 @@ public final class Engine implements Closeable {
      * Opening a directory as a channel is a POSIX idea; Windows refuses, and Java
      * exposes no alternative. Swallowed rather than crashing the engine, which
      * means durability on Windows is weaker than on Linux by precisely this gap.
-     * Recorded in docs/deferred.md rather than pretended away.
+     * A known gap, stated rather than pretended away.
      */
     private void syncDirectory() {
         try (FileChannel dir = FileChannel.open(directory, StandardOpenOption.READ)) {

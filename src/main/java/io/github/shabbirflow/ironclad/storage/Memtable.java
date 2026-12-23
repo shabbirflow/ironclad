@@ -119,4 +119,68 @@ public final class Memtable implements Iterable<SkipList.Entry<StoredValue>> {
     public Iterator<SkipList.Entry<StoredValue>> iterator() {
         return entries.iterator();
     }
+
+    /**
+     * A cursor starting at the first key >= from (null: the first key of all), so
+     * the memtable can sit in a merge beside the SSTables.
+     *
+     * Tombstones are reported, not hidden: a delete in RAM has to reach the merge to
+     * beat the older value still sitting in a file.
+     */
+    public EntryCursor cursor(byte[] from) {
+        return new Cursor(entries.iterator(from));
+    }
+
+    /**
+     * Turns the skip list's Iterator into an EntryCursor.
+     *
+     * The mismatch: Iterator.next() hands over an entry AND moves past it, while the
+     * merge must look at the same entry several times before moving on. So this holds
+     * exactly one entry pulled ahead of time, and only advance() pulls the next one.
+     *
+     * Static nested, not inner: it needs nothing from the Memtable except the
+     * iterator it is handed, so it carries no hidden reference to one.
+     */
+    private static final class Cursor implements EntryCursor {
+
+        private final Iterator<SkipList.Entry<StoredValue>> source;
+        private SkipList.Entry<StoredValue> current;     // the entry being looked at; null once exhausted
+
+        Cursor(Iterator<SkipList.Entry<StoredValue>> source) {
+            this.source = source;
+            advance();                                   // pull the first entry so the cursor starts on it
+        }
+
+        @Override
+        public boolean hasEntry() {
+            return current != null;
+        }
+
+        @Override
+        public byte[] key() {
+            return current.key();                        // looking does not pull; only advance() does
+        }
+
+        @Override
+        public byte[] value() {
+            // Exhaustive over the sealed type: a third kind of StoredValue would make
+            // this a compile error rather than a silent default.
+            return switch (current.value()) {
+                case StoredValue.Value present -> present.bytes();
+                case StoredValue.Tombstone ignored -> null;
+            };
+        }
+
+        @Override
+        public boolean isTombstone() {
+            return current.value() instanceof StoredValue.Tombstone;
+        }
+
+        // No `throws IOException`: an implementation may throw less than its
+        // interface declares, and walking RAM cannot fail the way a disk read can.
+        @Override
+        public void advance() {
+            current = source.hasNext() ? source.next() : null;
+        }
+    }
 }

@@ -79,7 +79,7 @@ public final class BloomFilter {
      * text, the one family where differing key LENGTHS accidentally decorrelate
      * the halves. A rate better than theory was the clue, and it was missed.
      *
-     * Known limits, both recorded in docs/deferred.md with triggers:
+     * Known limits, both accepted for now:
      * the hash still carries only CRC32C's 32 bits of entropy, so distinct keys
      * start colliding around the 32-bit birthday bound (measured: 481 collisions
      * per 2 million random keys, which is about 0.02% of absolute FPR and does not

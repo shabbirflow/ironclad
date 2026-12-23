@@ -1,6 +1,7 @@
 package io.github.shabbirflow.ironclad.sstable;
 
 import io.github.shabbirflow.ironclad.bytes.Varints;
+import io.github.shabbirflow.ironclad.storage.EntryCursor;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -358,10 +359,22 @@ public final class SsTableReader implements Closeable {
      * keeps the checked exception where it belongs instead of wrapping it.
      */
     public Cursor cursor() throws IOException {
-        return new Cursor();
+        return new Cursor(null);
     }
 
-    public final class Cursor {
+    /**
+     * A cursor positioned on the first entry whose key is >= from, or exhausted if
+     * no such key exists. A null from starts at the beginning of the file.
+     *
+     * Taking from here rather than offering a separate seek() is not cosmetic: the
+     * constructor reads a block, so seeking afterwards would read block 0, discard
+     * it, and then read the block actually wanted.
+     */
+    public Cursor cursor(byte[] from) throws IOException {
+        return new Cursor(from);
+    }
+
+    public final class Cursor implements EntryCursor {   // one of the merge's two kinds of source
 
         private int row = -1;              // which block we are inside
         private ByteBuffer block;
@@ -371,24 +384,43 @@ public final class SsTableReader implements Closeable {
         private byte kind;
         private byte[] value;              // null for a tombstone
 
-        private Cursor() throws IOException {
-            advance();                     // start positioned on the first entry
+        private Cursor(byte[] from) throws IOException {
+            if (from == null) {
+                advance();                 // start positioned on the first entry
+                return;
+            }
+            // Binary search picks the only block whose range can contain from. -1
+            // means from sorts below every block, so start at block 0 instead; the
+            // -1 after that is because advance() steps onto row + 1.
+            row = Math.max(blockFor(from), 0) - 1;
+            advance();
+            // Inside a block there is no offset table, so the entry can only be
+            // reached by parsing forward. This also crosses into the next block on
+            // its own when from falls in the gap after this block's last key,
+            // because advance() already handles running out of entries.
+            while (hasEntry() && Arrays.compareUnsigned(key, from) < 0) {
+                advance();
+            }
         }
 
         /** False once the file is exhausted. */
+        @Override
         public boolean hasEntry() {
             return key != null;
         }
 
+        @Override
         public byte[] key() {
             return key;
         }
 
+        @Override
         public boolean isTombstone() {
             return kind == SsTableFormat.KIND_TOMBSTONE;
         }
 
         /** The value, or null when this entry is a tombstone. */
+        @Override
         public byte[] value() {
             return value;
         }
@@ -398,6 +430,7 @@ public final class SsTableReader implements Closeable {
          * out. One block read per block, so a full scan of the file costs exactly
          * blockCount reads however many entries it holds.
          */
+        @Override
         public void advance() throws IOException {
             // A while, not an if: it has to keep walking if a block were ever empty,
             // and it is also what moves onto the first block at construction.

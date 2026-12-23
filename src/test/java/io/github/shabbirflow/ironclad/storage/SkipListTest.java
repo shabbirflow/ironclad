@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -271,5 +272,111 @@ class SkipListTest {
         assertThat(ours).isEqualTo(oracle.entrySet().stream()
                 .map(e -> e.getKey() + "=" + e.getValue())
                 .toList());
+    }
+
+    // ---- milestone 1.8: starting a walk in the middle ----
+
+    /** Catches: a start key that exists being skipped over. */
+    @Test
+    void iteratorFromAnExactKeyStartsOnThatKey() {
+        SkipList<String> list = new SkipList<>();
+        for (int i = 0; i < 1000; i++) {
+            list.put(b(String.format("key%05d", i)), "v" + i);
+        }
+
+        Iterator<SkipList.Entry<String>> it = list.iterator(b("key00500"));
+
+        assertThat(it.hasNext()).isTrue();
+        assertThat(s(it.next().key())).isEqualTo("key00500");
+    }
+
+    /**
+     * Catches: landing on the key BELOW the start instead of the first at or above
+     * it. A scan from "m" must never hand back something before "m".
+     */
+    @Test
+    void iteratorFromAMissingKeyStartsOnTheNextKeyAbove() {
+        SkipList<String> list = new SkipList<>();
+        list.put(b("apple"), "1");
+        list.put(b("cherry"), "2");
+        list.put(b("date"), "3");
+
+        Iterator<SkipList.Entry<String>> it = list.iterator(b("banana"));
+
+        assertThat(s(it.next().key())).isEqualTo("cherry");
+    }
+
+    /** Catches: walking off the end returning entries, or throwing instead of ending. */
+    @Test
+    void iteratorFromAboveEveryKeyIsEmpty() {
+        SkipList<String> list = new SkipList<>();
+        list.put(b("apple"), "1");
+        list.put(b("cherry"), "2");
+
+        assertThat(list.iterator(b("zzz")).hasNext()).isFalse();
+    }
+
+    /**
+     * Catches: the null case diverging from the no-argument walk. Compaction uses
+     * iterator(), scans use iterator(from); both must be the same machinery or only
+     * one of them stays tested.
+     */
+    @Test
+    void iteratorFromNullWalksEverythingJustLikeTheNoArgumentIterator() {
+        SkipList<String> list = new SkipList<>();
+        for (int i = 0; i < 500; i++) {
+            list.put(b(String.format("key%05d", i)), "v" + i);
+        }
+
+        List<String> viaNull = new ArrayList<>();
+        Iterator<SkipList.Entry<String>> it = list.iterator(null);
+        while (it.hasNext()) {
+            viaNull.add(s(it.next().key()));
+        }
+
+        List<String> viaNoArgument = new ArrayList<>();
+        for (SkipList.Entry<String> entry : list) {
+            viaNoArgument.add(s(entry.key()));
+        }
+
+        assertThat(viaNull).isEqualTo(viaNoArgument).hasSize(500);
+    }
+
+    /**
+     * Catches: anything the hand-written cases above miss. The express lanes make
+     * the descent easy to get subtly wrong -- dropping a lane one node too early or
+     * late only shows up for particular key/height combinations, and the heights
+     * are random. TreeMap.tailMap is the known-correct answer for every probe.
+     *
+     * 1000 keys guarantees several lanes exist, so the descent is genuinely
+     * exercised rather than degenerating to a linked-list walk.
+     */
+    @Test
+    void iteratorFromAgreesWithTreeMapTailMapForEveryProbe() {
+        SkipList<String> list = new SkipList<>();
+        TreeMap<String, String> oracle = new TreeMap<>();
+        Random random = new Random(1808);
+
+        for (int i = 0; i < 1000; i++) {
+            // Step of 10 leaves holes, so probes can land between real keys.
+            String key = String.format("key%06d", i * 10);
+            list.put(b(key), "v" + i);
+            oracle.put(key, "v" + i);
+        }
+
+        for (int probe = 0; probe < 200; probe++) {
+            // Deliberately includes keys that are not in the list.
+            String from = String.format("key%06d", random.nextInt(10_200));
+
+            List<String> actual = new ArrayList<>();
+            Iterator<SkipList.Entry<String>> it = list.iterator(b(from));
+            while (it.hasNext()) {
+                actual.add(s(it.next().key()));
+            }
+
+            assertThat(actual)
+                    .as("walk from %s", from)
+                    .isEqualTo(new ArrayList<>(oracle.tailMap(from, true).keySet()));
+        }
     }
 }
