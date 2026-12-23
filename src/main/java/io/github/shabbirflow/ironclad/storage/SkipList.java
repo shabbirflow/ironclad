@@ -24,9 +24,11 @@ import java.util.Random;
 public final class SkipList<V> implements Iterable<SkipList.Entry<V>> {
 
     /**
-     * A node reaching every lane would need 12 pointers; at p = 1/2 that supports
-     * a few million entries before search degrades. The memtable flushes long
-     * before then.
+     * How many lanes there are. Half the nodes of each lane reach the next one up, so
+     * the top lane holds about size / 2048 nodes, and that lane is walked one node at a
+     * time. A full memtable has ~18,000 entries, so ~9 nodes: nothing. At a million
+     * entries it is ~490 and lookups slow down visibly (see SkipListSizeBenchmark), so
+     * raise this before ever using the list at that size.
      */
     private static final int MAX_HEIGHT = 12;
 
