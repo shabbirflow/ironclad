@@ -23,6 +23,12 @@ make every file on disk unreadable.
 
 ## What works today
 
+- **Crash testing** — a separate process writes to the engine and is killed, at random
+  moments and at six exact points between file operations, such as after a new file is
+  published but before the log is deleted. After every kill the database must hold
+  exactly the writes it acknowledged, or those and one more. This proves survival of a
+  **process** crash. It cannot prove survival of a power cut: bytes handed to the
+  operating system outlive the process whether or not they were fsynced.
 - **Range scans** — `scan(from, to)` returns every live key in the range, in order,
   merged across the memtable and every file. It seeks straight to `from` with a
   binary search over each file's index, stops at `to`, and holds one entry per
@@ -63,7 +69,7 @@ make every file on disk unreadable.
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-168 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
+178 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
 tests notice.
 
 ## The file formats
@@ -118,7 +124,8 @@ a delete has nowhere to go but a newer file.
 ## Running it
 
 ```bash
-./gradlew test          # 168 tests
+./gradlew test          # 178 tests
+./gradlew test --tests '*CrashTest*' -Pkills=100   # a longer crash run
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
 ```

@@ -27,6 +27,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -84,11 +85,13 @@ public final class Engine implements Closeable {
     /** What recovery found on open, kept so tests and the CLI can report it. */
     private RecoveryResult recovery;
 
-    private Engine(Path directory, long flushThresholdBytes, boolean autoCompact) {
+    private Engine(Path directory, long flushThresholdBytes, boolean autoCompact,
+                   Consumer<CrashPoint> crashHook) {
         this.directory = directory;
         this.logPath = directory.resolve(LOG_NAME);
         this.flushThresholdBytes = flushThresholdBytes;
         this.autoCompact = autoCompact;
+        this.crashHook = crashHook;
     }
 
     /** Whether a flush may trigger a compaction. Only tests turn this off. */
@@ -105,6 +108,10 @@ public final class Engine implements Closeable {
     // modCount does -- and guarantees nothing the day there are threads.
     private int modificationCount;
 
+    // Told each time a CrashPoint is reached. Does nothing except in the crash test,
+    // where it kills the process on the spot.
+    private final Consumer<CrashPoint> crashHook;
+
     public static Engine open(Path directory) throws IOException {
         return open(directory, DEFAULT_FLUSH_THRESHOLD_BYTES);
     }
@@ -120,8 +127,14 @@ public final class Engine implements Closeable {
      */
     public static Engine open(Path directory, long flushThresholdBytes, boolean autoCompact)
             throws IOException {
+        return open(directory, flushThresholdBytes, autoCompact, point -> { });
+    }
+
+    /** Package-private: only the crash test passes a hook that does anything. */
+    static Engine open(Path directory, long flushThresholdBytes, boolean autoCompact,
+                       Consumer<CrashPoint> crashHook) throws IOException {
         Files.createDirectories(directory);
-        Engine engine = new Engine(directory, flushThresholdBytes, autoCompact);
+        Engine engine = new Engine(directory, flushThresholdBytes, autoCompact, crashHook);
         engine.openExistingTables();
         engine.recovery = WalReader.replay(engine.logPath, engine.memtable);
         // Opened after replay, not before: replay truncates a torn tail, and a
@@ -290,6 +303,7 @@ public final class Engine implements Closeable {
         //    writes the magic last, so a crash anywhere in here leaves only an
         //    unreferenced .tmp that the next open() sweeps away.
         SsTableInfo info = SsTableWriter.flush(memtable, temporary);
+        crashHook.accept(CrashPoint.FLUSH_BEFORE_RENAME);
 
         // 2. Publish by rename. A rename within one directory is atomic: the
         //    directory entry either exists complete or does not exist at all, so
@@ -308,8 +322,10 @@ public final class Engine implements Closeable {
         //    other direction is free — a crash here leaves a log whose records are
         //    already in the file, and replaying them a second time changes no read.
         //    Overlap is idempotent, gaps are fatal.
+        crashHook.accept(CrashPoint.FLUSH_BEFORE_LOG_DELETE);
         log.close();
         Files.delete(logPath);
+        crashHook.accept(CrashPoint.FLUSH_AFTER_LOG_DELETE);
         log = WalWriter.open(logPath);
 
         // 5. A fresh memtable, not a cleared one, so there is no moment where it is
@@ -362,16 +378,16 @@ public final class Engine implements Closeable {
         // to that file and resurrects the key.
         boolean mayDropTombstones = run.from() == 0;
 
-        // The output takes the oldest input's NAME. That is what makes the crash
-        // window safe: between publishing the output and deleting the other inputs,
-        // every surviving input is NEWER than the output and holds the same or a
-        // newer version of every key it contains, so a read in that window gets the
-        // same answer either way. Name it after the newest input instead and the
-        // output would shadow files that are actually newer than its contents.
+        // The output takes the oldest input's NAME, so it sorts as older than every
+        // input still waiting to be deleted. While they are all present they answer
+        // exactly as they did before the merge, so a crash in that window changes no
+        // read. Name it after the newest input instead and the output would shadow
+        // files that are actually newer than its contents.
         Path published = inputs.get(0).path();
         Path temporary = directory.resolve(published.getFileName() + TEMP_SUFFIX);
 
         SsTableInfo info = merge(inputs, temporary, mayDropTombstones);
+        crashHook.accept(CrashPoint.COMPACT_BEFORE_RENAME);
 
         // Every input reader closes BEFORE the file operations. Windows refuses to
         // replace or delete a file that still has an open handle, so leaving them
@@ -386,8 +402,14 @@ public final class Engine implements Closeable {
         // and no reader can ever observe a half-written one.
         Files.move(temporary, published,
                 StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        crashHook.accept(CrashPoint.COMPACT_BEFORE_INPUT_DELETES);
+        // Bugs live here: OLDEST FIRST, and the order matters. Die halfway and the
+        // files left are the newest ones, so anything they say is still the newest
+        // version. Delete the newest first and a leftover older file would sit above
+        // the merged one and answer with a stale value, or bring back a deleted key.
         for (int i = 1; i < inputs.size(); i++) {
-            Files.deleteIfExists(inputs.get(i).path());     // the run's other files
+            Files.deleteIfExists(inputs.get(i).path());
+            crashHook.accept(CrashPoint.COMPACT_BETWEEN_INPUT_DELETES);
         }
         syncDirectory();
 

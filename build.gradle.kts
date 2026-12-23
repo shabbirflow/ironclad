@@ -48,4 +48,6 @@ application {
 
 tasks.test {
     useJUnitPlatform()
+    // How many times CrashTest kills the engine: a few on every run, -Pkills=100 for a real one.
+    systemProperty("ironclad.kills", project.findProperty("kills") ?: "12")
 }
