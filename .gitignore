@@ -41,3 +41,8 @@ bin/
 
 ### Mac OS ###
 .DS_Store
+
+### Working notes, kept local ###
+/DECISIONS.md
+/docs/deferred.md
+/docs/questions.md
