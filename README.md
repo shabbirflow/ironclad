@@ -13,7 +13,7 @@ production software; it is a learning project with production discipline.
    Layer 4   Sharding      many Raft groups                      not planned
    Layer 3   Raft          five machines agree on one truth      next
    Layer 2   versioned keys, so a reader sees a frozen snapshot  after the engine
-   Layer 1   Storage       survives kill -9                      in progress
+   Layer 1   Storage       survives kill -9                      works, one thread
 ```
 
 Transactions and the Hermitage isolation suite are deliberately deferred: Raft
@@ -35,6 +35,10 @@ make every file on disk unreadable.
   source in memory, so a scan never needs the range to fit in RAM. Compaction and
   scans share one merge, because "newest version wins" is the rule most dangerous to
   implement twice. Writing during a scan fails fast instead of returning a mixture.
+- **Write amplification: about 5x** — after 66 flushes of unique keys, 5.2 bytes had
+  reached the disk per byte written: 1.1 for the log, 1.1 for the flush and 3.05 for
+  merging. Merging everything on every flush would have cost 37x. This is a count, not a
+  timing, so a test holds it there.
 - **Compaction** — files of similar size are merged into one, newest version of
   each key winning, so repeated writes stop accumulating and deleted data finally
   leaves the disk. Size-tiered, over a run of files **contiguous in age** — which is
@@ -69,7 +73,7 @@ make every file on disk unreadable.
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-178 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
+179 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
 tests notice.
 
 ## The file formats
@@ -124,7 +128,7 @@ a delete has nowhere to go but a newer file.
 ## Running it
 
 ```bash
-./gradlew test          # 178 tests
+./gradlew test          # 179 tests
 ./gradlew test --tests '*CrashTest*' -Pkills=100   # a longer crash run
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
