@@ -1,6 +1,7 @@
 package io.github.shabbirflow.ironclad.engine;
 
 import io.github.shabbirflow.ironclad.sstable.SsTableInfo;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import io.github.shabbirflow.ironclad.wal.WalCodec;
 import io.github.shabbirflow.ironclad.wal.WalRecord;
 import org.junit.jupiter.api.Test;
@@ -56,7 +57,7 @@ class WriteAmplificationTest {
                     byte[] key = String.format("key%09d", number).getBytes(StandardCharsets.UTF_8);
                     engine.put(key, value);
                     userBytes += key.length + value.length;
-                    logBytes += WalCodec.encode(new WalRecord.Put(key, value)).remaining();
+                    logBytes += WalCodec.encode(new WalRecord.Put(new VersionedKey(key, engine.lastVersion()), value)).remaining();
                 }
                 flushBytes += engine.flush().map(SsTableInfo::fileBytes).orElseThrow();
                 mergeBytes += engine.compact().map(SsTableInfo::fileBytes).orElse(0L);

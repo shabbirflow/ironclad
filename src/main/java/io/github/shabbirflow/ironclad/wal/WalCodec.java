@@ -1,6 +1,7 @@
 package io.github.shabbirflow.ironclad.wal;
 
 import io.github.shabbirflow.ironclad.bytes.Varints;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 
 import java.nio.ByteBuffer;
 import java.util.zip.CRC32C;
@@ -17,12 +18,13 @@ import java.util.zip.CRC32C;
  *
  * By byte index, for a 7-byte key and a 7-byte value:
  *
- *   0  1  2  3 | 4  5  6  7 | 8     9     10..16    17      18..24
- *   \--crc32c-/ \--length--/ kind  keyLen  key     valLen   value
- *                            \------------ payload ---------/
+ *   0  1  2  3 | 4  5  6  7 | 8     9     10..16   17..24    25      26..32
+ *   \--crc32c-/ \--length--/ kind  keyLen  key     version  valLen   value
+ *                            \----------------- payload --------------/
  *
- *   payload = [ kind : 1 ][ keyLength : varint ][ key ][ valueLength : varint ][ value ]
- *             kind 1 = put, kind 2 = delete, which stops after the key
+ *   payload = [ kind : 1 ][ keyLength : varint ][ key ][ version : 8 ]
+ *             [ valueLength : varint ][ value ]
+ *             kind 1 = put, kind 2 = delete, which stops after the version
  *
  * Varints here are high-group-first, matching the big-endian fixed fields, so the
  * whole record reads most significant first in one direction.
@@ -58,7 +60,7 @@ public final class WalCodec {
 
     /** The complete on-disk record, header included, ready to append. */
     public static ByteBuffer encode(WalRecord record) {
-        byte[] key = record.key();
+        VersionedKey key = record.key();
         // An exhaustive switch over the sealed interface, not an instanceof check:
         // add a third kind of record and this stops compiling until it is handled.
         byte[] value = switch (record) {
@@ -66,14 +68,13 @@ public final class WalCodec {
             case WalRecord.Delete delete -> null;
         };
 
-        int payloadBytes = 1 + Varints.length(key.length) + key.length
+        int payloadBytes = 1 + key.encodedLength()
                 + (value == null ? 0 : Varints.length(value.length) + value.length);
 
         ByteBuffer buffer = ByteBuffer.allocate(HEADER_BYTES + payloadBytes);
         buffer.position(HEADER_BYTES);                      // leave room for the header
         buffer.put(value == null ? KIND_DELETE : KIND_PUT);
-        Varints.put(buffer, key.length);
-        buffer.put(key);
+        key.writeTo(buffer);                                // key length, key, version
         if (value != null) {
             Varints.put(buffer, value.length);
             buffer.put(value);
@@ -128,12 +129,12 @@ public final class WalCodec {
         // our own format is wrong rather than the disk having lied.
         ByteBuffer payload = source.slice(start + HEADER_BYTES, length);
         byte kind = payload.get();
-        int keyLength = Varints.get(payload);
-        if (keyLength < 0 || keyLength > payload.remaining()) {
-            return new DecodeResult.Corrupt("key length " + keyLength + " does not fit the record");
+        VersionedKey key;
+        try {
+            key = VersionedKey.readFrom(payload);
+        } catch (IllegalArgumentException impossible) {      // a length or version that cannot be real
+            return new DecodeResult.Corrupt(impossible.getMessage());
         }
-        byte[] key = new byte[keyLength];
-        payload.get(key);
 
         return switch (kind) {
             case KIND_DELETE -> new DecodeResult.Ok(

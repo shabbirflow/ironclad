@@ -12,6 +12,7 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
+import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
@@ -23,7 +24,7 @@ import java.util.concurrent.TimeUnit;
  * so no ordinary test would notice.
  *
  * The step to a million is steeper on purpose: 12 lanes are too few for that many keys
- * and the list no longer fits in the CPU's cache. A real memtable flushes at ~18,000.
+ * and the list no longer fits in the CPU's cache. A real memtable flushes at ~17,000.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
@@ -37,14 +38,14 @@ public class SkipListSizeBenchmark {
     private int size;
 
     private final byte[][] probes = new byte[4_096][];
-    private SkipList<byte[]> list;
+    private SkipList<byte[], byte[]> list;
     private int next;
 
     @Setup
     public void fill() {
         Random random = new Random(42);
         byte[] value = new byte[100];
-        list = new SkipList<>(new Random(1));
+        list = new SkipList<>(Arrays::compareUnsigned, new Random(1));
         for (int i = 0; i < size; i++) {
             byte[] key = new byte[16];
             random.nextBytes(key);

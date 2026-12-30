@@ -28,7 +28,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * Invariant: after a kill, the database holds exactly the first M writes, where M is
  * the last acknowledged write or the one after it. One more is allowed because the
- * writer can die after the engine saved a write but before it was noted down.
+ * writer can die after the engine saved a write but before it was noted down. Write
+ * number M also has version M, and the database can still be read as of any version
+ * before it.
  *
  * What this cannot catch: a missing fsync. Bytes handed to the operating system
  * survive the death of the process whether or not they reached the disk; only a
@@ -47,7 +49,7 @@ class CrashTest {
 
     // What the database should hold after its first `applied` writes. JUnit builds a new
     // CrashTest for every case, so each one starts from an empty database.
-    private TreeMap<String, String> expected = new TreeMap<>();
+    private final TreeMap<String, String> expected = new TreeMap<>();
     private int applied;
 
     /**
@@ -105,24 +107,31 @@ class CrashTest {
         for (int number = applied + 1; number <= promised; number++) {
             apply(expected, CrashWriter.op(seed, number));
         }
-        TreeMap<String, String> oneMore = new TreeMap<>(expected);
-        apply(oneMore, CrashWriter.op(seed, promised + 1));
-
         String moment = "%s, last promise %d".formatted(crash, promised);
         try (Engine engine = Engine.open(database(), CrashWriter.FLUSH_THRESHOLD_BYTES, true)) {
             // A kill can tear the end of the log. It must never look like corruption.
             assertThat(engine.recovery().stopReason()).as(moment)
                     .isNotEqualTo(RecoveryResult.StopReason.CORRUPT);
 
-            Map<String, String> actual = scanEverything(engine);
-            if (actual.equals(oneMore)) {
-                expected = oneMore;
-                applied = promised + 1;
-            } else {
-                assertThat(actual).as(moment).isEqualTo(expected);
-                applied = promised;
+            // Every write takes one number, so the engine itself says how many it holds. Fewer
+            // than promised is a lost write; more than one extra is a number skipped or reused.
+            applied = (int) engine.lastVersion();
+            assertThat(applied).as(moment).isBetween(promised, promised + 1);
+            if (applied > promised) {
+                apply(expected, CrashWriter.op(seed, applied));   // saved, but killed before the promise
             }
+
+            assertThat(scanEverything(engine, applied)).as(moment).isEqualTo(expected);
             assertGetAgrees(engine, expected, moment);        // the other read path
+
+            // The past must survive too: the database halfway through its life, rebuilt
+            // from the same list of writes.
+            TreeMap<String, String> halfway = new TreeMap<>();
+            for (int number = 1; number <= applied / 2; number++) {
+                apply(halfway, CrashWriter.op(seed, number));
+            }
+            assertThat(scanEverything(engine, applied / 2)).as("%s, as of %d", moment, applied / 2)
+                    .isEqualTo(halfway);
         }
     }
 
@@ -171,9 +180,9 @@ class CrashTest {
         }
     }
 
-    private static Map<String, String> scanEverything(Engine engine) throws IOException {
+    private static Map<String, String> scanEverything(Engine engine, long asOf) throws IOException {
         Map<String, String> found = new TreeMap<>();
-        for (Scan scan = engine.scan(null, null); scan.hasEntry(); scan.advance()) {
+        for (Scan scan = engine.scan(null, null, asOf); scan.hasEntry(); scan.advance()) {
             found.put(text(scan.key()), text(scan.value()));
         }
         return found;

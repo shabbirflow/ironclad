@@ -4,6 +4,7 @@ import io.github.shabbirflow.ironclad.bytes.Varints;
 import io.github.shabbirflow.ironclad.storage.Memtable;
 import io.github.shabbirflow.ironclad.storage.SkipList;
 import io.github.shabbirflow.ironclad.storage.StoredValue;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -11,7 +12,6 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.zip.CRC32C;
 
@@ -34,10 +34,10 @@ import java.util.zip.CRC32C;
 public final class SsTableWriter implements AutoCloseable {
 
     /**
-     * One row of the index. firstKey answers "could the key I want be in this
-     * block?", offset says where to seek, length says how much to read.
+     * One row of the index. lastKey answers "does this block reach as far as what I
+     * want?", offset says where to seek, length says how much to read.
      */
-    private record IndexEntry(byte[] firstKey, long offset, int length) {}
+    private record IndexEntry(VersionedKey lastKey, long offset, int length) {}
 
     /** The open file. Written forward only; we never seek backwards. */
     private final FileChannel channel;
@@ -52,15 +52,12 @@ public final class SsTableWriter implements AutoCloseable {
     /** How many entries are in the block so far. Zero means the block is empty. */
     private int entriesInBlock;
 
-    /** The first key of the block being filled; becomes this block's index row. */
-    private byte[] firstKeyInBlock;
-
     /** One row per block written so far, in file order, which is also key order. */
     private final List<IndexEntry> index = new ArrayList<>();
 
     /**
-     * One 64-bit hash per key added, kept until finish() can size the bloom
-     * filter. Eight bytes an entry, and nothing else about the key is retained.
+     * One 64-bit hash per distinct user key, kept until finish() can size the bloom
+     * filter. Eight bytes a key, and nothing else about the key is retained.
      *
      * Why keep them at all: the filter's size depends on the number of keys, which
      * is only known once the last one has arrived, and a bloom filter cannot be
@@ -75,9 +72,12 @@ public final class SsTableWriter implements AutoCloseable {
     /** Total key/value pairs, recorded in the footer for later sizing decisions. */
     private long entryCount;
 
-    /** The key range this file covers; */
-    private byte[] firstKey;
-    private byte[] lastKey;
+    /** The range this file covers. lastKey is also the last key of the block being filled. */
+    private VersionedKey firstKey;
+    private VersionedKey lastKey;
+
+    /** The highest version in the file, so a restart knows which numbers are already used. */
+    private long maxVersion;
 
     /** Set by finish(), after which nothing more may be added. */
     private boolean finished;
@@ -99,17 +99,16 @@ public final class SsTableWriter implements AutoCloseable {
     }
 
     /**
-     * Writes every entry of a memtable to a new file, in key order, which is what
-     * lane 0 of the skip list already is: a flush does no sorting at all.
+     * Writes every version in a memtable to a new file, in order, which is what lane 0
+     * of the skip list already is: a flush does no sorting at all.
      *
      * Tombstones are written, not skipped. Dropping them here would publish a file
      * that silently agrees with the older files it is meant to override, which is
-     * the resurrection bug in its purest form. They are only safe to drop during a
-     * compaction that rewrites every file holding the key — milestone 1.7.
+     * the resurrection bug in its purest form.
      */
     public static SsTableInfo flush(Memtable memtable, Path path) throws IOException {
         try (SsTableWriter writer = create(path)) {
-            for (SkipList.Entry<StoredValue> entry : memtable) {
+            for (SkipList.Entry<VersionedKey, StoredValue> entry : memtable) {
                 // The memtable's two cases become the file's two kinds. A switch,
                 // so a third kind of stored value would break the build here rather
                 // than quietly fail to reach disk.
@@ -123,7 +122,7 @@ public final class SsTableWriter implements AutoCloseable {
     }
 
     /** A normal key and value. */
-    public void add(byte[] key, byte[] value) throws IOException {
+    public void add(VersionedKey key, byte[] value) throws IOException {
         append(SsTableFormat.KIND_VALUE, key, value);
     }
 
@@ -132,27 +131,27 @@ public final class SsTableWriter implements AutoCloseable {
      * Needed because an older file on disk may still hold a value for this key and
      * cannot be edited, so the delete has to be written somewhere newer.
      */
-    public void addTombstone(byte[] key) throws IOException {
+    public void addTombstone(VersionedKey key) throws IOException {
         append(SsTableFormat.KIND_TOMBSTONE, key, null);
     }
 
-    private void append(byte kind, byte[] key, byte[] value) throws IOException {
+    private void append(byte kind, VersionedKey key, byte[] value) throws IOException {
         if (finished) {
             throw new IllegalStateException("this table is already finished");
         }
 
-        // Keys must arrive sorted and unique, because the index and every later
-        // binary search assume it. Checking costs one comparison; a file written
-        // out of order would simply fail to find keys that are in it, which is a
+        // Entries must arrive in VersionedKey order and only once, because the index and
+        // every later binary search assume it. Checking costs one comparison; a file
+        // written out of order would simply fail to find keys that are in it, which is a
         // miserable bug to meet months later.
-        if (lastKey != null && Arrays.compareUnsigned(lastKey, key) >= 0) {
+        if (lastKey != null && lastKey.compareTo(key) >= 0) {
             throw new IllegalArgumentException("keys must be added in ascending order, and only once");
         }
 
-        // Work out the entry's size before writing any of it: kind byte, the key's
-        // length as a varint and the key itself, then the same for the value.
-        // A tombstone stops after the key, so it contributes nothing more.
-        int entryBytes = 1 + Varints.length(key.length) + key.length
+        // Work out the entry's size before writing any of it: kind byte, the key with
+        // its version, then the value's length and the value itself. A tombstone stops
+        // after the version, so it contributes nothing more.
+        int entryBytes = 1 + key.encodedLength()
                 + (value == null ? 0 : Varints.length(value.length) + value.length);
 
         // Seal the current block if this entry would push it past the target, but
@@ -167,22 +166,21 @@ public final class SsTableWriter implements AutoCloseable {
         ensureRoom(entryBytes + SsTableFormat.CHECKSUM_BYTES);
 
         block.put(kind);                      // 1 = value, 2 = tombstone
-        Varints.put(block, key.length);       // how many key bytes follow
-        block.put(key);
+        key.writeTo(block);                   // key length, key, version
         if (value != null) {
             Varints.put(block, value.length); // how many value bytes follow
             block.put(value);
         }
 
-        // Every key goes into the bloom filter, TOMBSTONES INCLUDED. A deleted key
+        // Every USER key goes into the bloom filter, TOMBSTONES INCLUDED. A deleted key
         // still has to be findable here, or the engine skips this file, drops to an
-        // older one and resurrects the value the tombstone exists to hide.
-        recordKeyHash(key);
-
-        // The first key to land in an empty block becomes that block's index key.
-        if (entriesInBlock == 0) {
-            firstKeyInBlock = key;
+        // older one and resurrects the value the tombstone exists to hide. Versions of
+        // one key arrive next to each other, so hashing the first of them is enough.
+        if (lastKey == null || !key.hasSameUserKey(lastKey)) {
+            recordKeyHash(key.userKey());
         }
+
+        maxVersion = Math.max(maxVersion, key.version());
         entriesInBlock++;
         entryCount++;
 
@@ -212,14 +210,14 @@ public final class SsTableWriter implements AutoCloseable {
         int length = block.position();        // entries plus that checksum
         writeFully(block.flip());             // flip: stop filling, start reading
 
-        // One index row per block: this block's first key, where it starts in the
-        // file, and how long it is. A reader needs all three.
-        index.add(new IndexEntry(firstKeyInBlock, fileOffset, length));
+        // One index row per block: this block's last key, where it starts in the file,
+        // and how long it is. Bugs live here: lastKey is right only because append()
+        // seals the old block BEFORE it moves lastKey on to the new entry.
+        index.add(new IndexEntry(lastKey, fileOffset, length));
 
         fileOffset += length;                 // the next block starts here
         block.clear();                        // forget the bytes, reuse the buffer
         entriesInBlock = 0;
-        firstKeyInBlock = null;
     }
 
     /** Doubles the hash array when it fills. The usual amortised-growth trick. */
@@ -258,7 +256,9 @@ public final class SsTableWriter implements AutoCloseable {
         channel.force(true);
         finished = true;
 
-        return new SsTableInfo(entryCount, index.size(), fileOffset, firstKey, lastKey);
+        return new SsTableInfo(entryCount, index.size(), fileOffset,
+                firstKey == null ? null : firstKey.userKey(),
+                lastKey == null ? null : lastKey.userKey());
     }
 
     /**
@@ -276,24 +276,24 @@ public final class SsTableWriter implements AutoCloseable {
     }
 
     /**
-     * Writes every index row, then a checksum over all of them, and returns how
-     * many bytes that took so the footer can record it.
+     * Writes the highest version, every index row, then a checksum over all of it, and
+     * returns how many bytes that took so the footer can record it.
      *
      * Two passes over the rows: the first adds up the exact size, the second fills
      * a buffer of precisely that size. Measuring first means no growing, no
      * copying, and no guessing.
      */
     private int writeIndex() throws IOException {
-        int bytes = SsTableFormat.CHECKSUM_BYTES;
+        int bytes = Long.BYTES + SsTableFormat.CHECKSUM_BYTES;      // maxVersion and the crc
         for (IndexEntry entry : index) {
-            // varint key length + the key + an 8-byte offset + a 4-byte length
-            bytes += Varints.length(entry.firstKey().length) + entry.firstKey().length + 8 + 4;
+            // the key with its version + an 8-byte offset + a 4-byte length
+            bytes += entry.lastKey().encodedLength() + 8 + 4;
         }
 
         ByteBuffer buffer = ByteBuffer.allocate(bytes);
+        buffer.putLong(maxVersion);
         for (IndexEntry entry : index) {
-            Varints.put(buffer, entry.firstKey().length);
-            buffer.put(entry.firstKey());
+            entry.lastKey().writeTo(buffer);
             buffer.putLong(entry.offset());   // long: a file can be larger than 2 GB
             buffer.putInt(entry.length());    // int: one block is never that big
         }

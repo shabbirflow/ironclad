@@ -2,6 +2,7 @@ package io.github.shabbirflow.ironclad.engine;
 
 import io.github.shabbirflow.ironclad.sstable.Lookup;
 import io.github.shabbirflow.ironclad.sstable.SsTableReader;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -18,9 +19,8 @@ import java.util.Random;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * IN ONE LINE: merges real files and checks that every read still answers the
- * same, that space is actually reclaimed, and that a tombstone is never dropped
- * while something older could still contradict it.
+ * IN ONE LINE: merges real files and checks that every read, as of every version, still
+ * answers the same, and that no version and no tombstone is lost.
  *
  * Most tests open the engine with autoCompact off, so the file layout can be built
  * deliberately and compaction run at a known moment.
@@ -103,40 +103,38 @@ class CompactionTest {
     }
 
     /**
-     * Catches: compaction not actually reclaiming anything. A key written four
-     * times occupies four entries across four files; afterwards it must occupy one.
+     * Catches: a merge that keeps only the newest version, which would rewrite the past.
+     * Four rounds over 100 keys are 400 entries before the merge and 400 after it, and
+     * each round is still readable at the version it ended on.
      */
     @Test
-    void repeatedWritesCollapseToOneEntry() throws IOException {
-        long bytesBefore;
+    void everyVersionSurvivesTheMerge() throws IOException {
         try (Engine engine = openManual()) {
+            long[] endOfRound = new long[4];
             for (int round = 0; round < 4; round++) {
                 for (int i = 0; i < 100; i++) {
                     engine.put(b("key" + i), b("round" + round));
                 }
                 engine.flush();
+                endOfRound[round] = engine.lastVersion();
             }
-            bytesBefore = totalTableBytes();
 
-            engine.compact();
-        }
+            assertThat(engine.compact().orElseThrow().entryCount()).isEqualTo(400);
 
-        try (SsTableReader merged = SsTableReader.open(tableFiles().get(0))) {
-            assertThat(merged.entryCount()).isEqualTo(100);      // not 400
+            for (int round = 0; round < 4; round++) {
+                for (int i = 0; i < 100; i++) {
+                    assertThat(s(engine.get(b("key" + i), endOfRound[round]))).isEqualTo("round" + round);
+                }
+            }
         }
-        assertThat(totalTableBytes()).isLessThan(bytesBefore / 2);
     }
 
     /**
-     * THE GATE TEST. A tombstone may only be dropped when the merge includes the
-     * oldest file, because only then is there nothing older left to contradict it.
+     * THE GATE TEST. The value a tombstone hides may sit in a file outside the merge.
+     * If the tombstone were dropped, that value would be uncovered and the key would
+     * come back.
      *
-     * Here the run does NOT include the oldest file, so the tombstone must be
-     * written into the merged file. If it were dropped, the value sitting in the
-     * untouched oldest file would be uncovered and the key would come back.
-     *
-     * Catches: dropping tombstones unconditionally, which is the single most
-     * tempting mistake in this milestone.
+     * Catches: dropping tombstones, which is the single most tempting mistake in a merge.
      */
     @Test
     void aTombstoneIsKeptWhenAnOlderFileIsNotPartOfTheMerge() throws IOException {
@@ -171,7 +169,7 @@ class CompactionTest {
         boolean tombstoneSomewhere = false;
         for (Path table : tableFiles()) {
             try (SsTableReader reader = SsTableReader.open(table)) {
-                if (reader.get(b("victim")) instanceof Lookup.Deleted) {
+                if (reader.get(b("victim"), VersionedKey.LATEST) instanceof Lookup.Deleted) {
                     tombstoneSomewhere = true;
                 }
             }
@@ -186,18 +184,16 @@ class CompactionTest {
     }
 
     /**
-     * Catches: tombstones never being dropped, so deletes never free space. The
-     * mirror of the test above: when the run DOES include the oldest file, nothing
-     * older exists and the tombstone can finally go.
+     * Catches: the old shortcut, "the merge includes the oldest file, so the tombstone can
+     * go". It was right when the merge also threw away the value. Now the value is kept, in
+     * the same file, and without its tombstone the deleted key comes back.
      */
     @Test
-    void aTombstoneIsDroppedWhenTheMergeIncludesTheOldestFile() throws IOException {
+    void aTombstoneIsKeptEvenWhenTheMergeIncludesTheOldestFile() throws IOException {
         try (Engine engine = openManual()) {
-            // Both the value and the tombstone must land INSIDE the run that gets
-            // merged. A first version of this test put the delete in a fifth, much
-            // smaller file, which the policy then left out of the run — so the
-            // tombstone was correctly kept and the test failed. The engine was
-            // right; the test had built the wrong situation.
+            // Both the value and the tombstone must land INSIDE the run that gets merged,
+            // so all four files are the same size.
+            long beforeTheDelete = 0;
             for (int file = 0; file < 4; file++) {
                 for (int i = 0; i < 100; i++) {
                     engine.put(b("file" + file + "-key" + i), b("v"));
@@ -206,6 +202,7 @@ class CompactionTest {
                     engine.put(b("victim"), b("doomed"));
                 }
                 if (file == 3) {
+                    beforeTheDelete = engine.lastVersion();
                     engine.delete(b("victim"));
                 }
                 engine.flush();
@@ -215,13 +212,7 @@ class CompactionTest {
 
             assertThat(engine.tableCount()).isEqualTo(1);
             assertThat(engine.get(b("victim"))).isNull();
-        }
-
-        // Nothing anywhere mentions the key any more: no value, and no tombstone.
-        for (Path table : tableFiles()) {
-            try (SsTableReader reader = SsTableReader.open(table)) {
-                assertThat(reader.get(b("victim"))).isEqualTo(Lookup.NOT_IN_THIS_FILE);
-            }
+            assertThat(s(engine.get(b("victim"), beforeTheDelete))).isEqualTo("doomed");
         }
     }
 
@@ -345,14 +336,6 @@ class CompactionTest {
         assertThat(Files.exists(corpse)).isFalse();
     }
 
-    private long totalTableBytes() throws IOException {
-        long total = 0;
-        for (Path table : tableFiles()) {
-            total += Files.size(table);
-        }
-        return total;
-    }
-
     /** Catches: a cursor that skips or repeats entries at a block boundary. */
     @Test
     void aCursorWalksEveryEntryInOrder() throws IOException {
@@ -369,7 +352,7 @@ class CompactionTest {
             assertThat(reader.blockCount()).isGreaterThan(1);        // crosses blocks
             SsTableReader.Cursor cursor = reader.cursor();
             while (cursor.hasEntry()) {
-                seen.add(s(cursor.key()) + (cursor.isTombstone() ? "=gone" : "=" + s(cursor.value())));
+                seen.add(s(cursor.key().userKey()) + (cursor.isTombstone() ? "=gone" : "=" + s(cursor.value())));
                 cursor.advance();
             }
         }

@@ -12,36 +12,44 @@ production software; it is a learning project with production discipline.
 ```
    Layer 4   Sharding      many Raft groups                      not planned
    Layer 3   Raft          five machines agree on one truth      next
-   Layer 2   versioned keys, so a reader sees a frozen snapshot  after the engine
+   Layer 2   versioned keys, so a reader sees a frozen snapshot  works, one thread
    Layer 1   Storage       survives kill -9                      works, one thread
 ```
 
 Transactions and the Hermitage isolation suite are deliberately deferred: Raft
 needs a state machine, not MVCC, and the headline result does not depend on them.
-Versioned keys come first anyway, because changing the key encoding later would
-make every file on disk unreadable.
+Versioned keys came first anyway, because changing the key encoding later would
+have made every file on disk unreadable.
 
 ## What works today
 
+- **Versioned keys** — nothing is overwritten. Every put and delete gets the next number
+  and is stored beside the versions before it, sorted by user key and then newest first.
+  `get(key, version)` jumps to where that version would sit and takes the first entry
+  there, if it still belongs to the same key, so any past version can be read. A random
+  test checks this against a complete history through flushes, merges and restarts, and
+  the crash test checks that old versions survive being killed. Old versions are not
+  cleaned up yet, so disk use grows with every overwrite.
 - **Crash testing** — a separate process writes to the engine and is killed, at random
   moments and at six exact points between file operations, such as after a new file is
   published but before the log is deleted. After every kill the database must hold
-  exactly the writes it acknowledged, or those and one more. This proves survival of a
+  exactly the writes it acknowledged, or those and one more, and must still answer
+  correctly as of an older version. This proves survival of a
   **process** crash. It cannot prove survival of a power cut: bytes handed to the
   operating system outlive the process whether or not they were fsynced.
 - **Range scans** — `scan(from, to)` returns every live key in the range, in order,
   merged across the memtable and every file. It seeks straight to `from` with a
   binary search over each file's index, stops at `to`, and holds one entry per
-  source in memory, so a scan never needs the range to fit in RAM. Compaction and
-  scans share one merge, because "newest version wins" is the rule most dangerous to
-  implement twice. Writing during a scan fails fast instead of returning a mixture.
-- **Write amplification: about 5x** — after 66 flushes of unique keys, 5.2 bytes had
-  reached the disk per byte written: 1.1 for the log, 1.1 for the flush and 3.05 for
-  merging. Merging everything on every flush would have cost 37x. This is a count, not a
-  timing, so a test holds it there.
-- **Compaction** — files of similar size are merged into one, newest version of
-  each key winning, so repeated writes stop accumulating and deleted data finally
-  leaves the disk. Size-tiered, over a run of files **contiguous in age** — which is
+  source in memory, so a scan never needs the range to fit in RAM. A scan reads as of
+  one version, so writes made while it runs do not change what it returns. A compaction
+  still ends it, with a clear error, because it deletes files the scan is reading.
+- **Write amplification: about 5.6x** — after 66 flushes of unique keys, 5.6 bytes had
+  reached the disk per byte written: 1.2 for the log, 1.1 for the flush and 3.3 for
+  merging. Merging everything on every flush would have copied each byte over 30 times.
+  This is a count, not a timing, so a test holds it there.
+- **Compaction** — files of similar size are merged into one, so a lookup has fewer
+  files to ask. Every version and every tombstone is kept, because dropping a tombstone
+  while an older value is still there would bring the deleted key back. Size-tiered, over a run of files **contiguous in age** — which is
   a correctness requirement, not tidiness, and the merged file takes its oldest
   input's name so a crash mid-merge cannot produce a stale read.
 - **Bloom filters** — a bitmap per file that answers "definitely not here" or
@@ -73,7 +81,7 @@ make every file on disk unreadable.
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-179 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
+205 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
 tests notice.
 
 ## The file formats
@@ -82,23 +90,24 @@ The same pair, `user:42` → `shabbir`, 14 bytes of information:
 
 | | memtable | write-ahead log | SSTable |
 |---|---|---|---|
-| costs | ~96 B | 25 B | ~17.3 B |
+| costs | ~150 B | 33 B | ~26.5 B |
 | framing unit | a Java object | one record | one ~4 KB block |
 | checksum unit | none | one record | one block |
 | must survive | nothing | a power cut mid-write | being read for years |
 
 Framing is sized to the failure it defends against. The log can be torn
 mid-record, so it pays per record. An SSTable is never modified once written, so
-one checksum covers roughly 240 entries. The memtable can be lost entirely
+one checksum covers roughly 160 entries. The memtable can be lost entirely
 without consequence, so it pays nothing for durability and spends it all on
 pointers.
 
 ```
 SSTable:  [ data block ][ data block ] … [ bloom filter ][ index block ][ footer : 44 B ]
 block:    [ entry ][ entry ] … [ crc32c : 4 ]
-entry:    [ kind : 1 ][ keyLen : varint ][ key ][ valueLen : varint ][ value ]
+entry:    [ kind : 1 ][ keyLen : varint ][ key ][ version : 8 ][ valueLen : varint ][ value ]
 filter:   [ bitCount : 4 ][ hashCount : 1 ][ bits ][ crc32c : 4 ]
-index:    one row per block — [ keyLen : varint ][ first key ][ offset : 8 ][ length : 4 ]
+index:    [ maxVersion : 8 ][ row per block ] … [ crc32c : 4 ]
+row:      [ keyLen : varint ][ last key ][ version : 8 ][ offset : 8 ][ length : 4 ]
 footer:   [ indexOffset : 8 ][ indexLength : 4 ][ filterOffset : 8 ][ filterLength : 4 ]
           [ entryCount : 8 ][ version : 4 ][ magic : 8 ]
 ```
@@ -110,8 +119,8 @@ absent one usually costs **none**.
 ## The read path
 
 ```
-get("user:42")
-  memtable           Value -> return it | Tombstone -> absent | not here -> keep going
+get("user:42", as of version 90)
+  memtable           Value -> return it | Tombstone -> absent | nothing that old -> keep going
   sstable-000007     newest file
   sstable-000006       Found         -> return it
   sstable-000005       Deleted       -> absent.  STOP: do not read older files
@@ -121,14 +130,13 @@ get("user:42")
 
 Each file is asked only after its bloom filter says "maybe", so most of those steps
 cost nothing. Deletes work by shadowing, not by erasure: the old value is still on
-the disk and is simply unreachable — until a compaction that includes the oldest
-file rewrites it away, which is the only moment a delete can safely free space. That is forced by the format — an SSTable is immutable, so
-a delete has nowhere to go but a newer file.
+the disk, and a read as of an older version can still reach it. That is forced by the
+format — an SSTable is immutable, so a delete has nowhere to go but a newer file.
 
 ## Running it
 
 ```bash
-./gradlew test          # 179 tests
+./gradlew test          # 205 tests
 ./gradlew test --tests '*CrashTest*' -Pkills=100   # a longer crash run
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad

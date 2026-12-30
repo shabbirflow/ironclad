@@ -3,6 +3,7 @@ package io.github.shabbirflow.ironclad.engine;
 import io.github.shabbirflow.ironclad.sstable.Lookup;
 import io.github.shabbirflow.ironclad.sstable.SsTableReader;
 import io.github.shabbirflow.ironclad.wal.RecoveryResult;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -101,12 +102,12 @@ class EngineTest {
 
         // The value is still physically on the disk, in the older file, untouched.
         try (SsTableReader older = SsTableReader.open(table(1))) {
-            assertThat(older.get(b("k"))).isInstanceOf(Lookup.Found.class);
-            assertThat(s(((Lookup.Found) older.get(b("k"))).value())).isEqualTo("v");
+            assertThat(older.get(b("k"), VersionedKey.LATEST)).isInstanceOf(Lookup.Found.class);
+            assertThat(s(((Lookup.Found) older.get(b("k"), VersionedKey.LATEST)).value())).isEqualTo("v");
         }
         // And the newer file is the one that overrules it.
         try (SsTableReader newer = SsTableReader.open(table(2))) {
-            assertThat(newer.get(b("k"))).isInstanceOf(Lookup.Deleted.class);
+            assertThat(newer.get(b("k"), VersionedKey.LATEST)).isInstanceOf(Lookup.Deleted.class);
         }
     }
 

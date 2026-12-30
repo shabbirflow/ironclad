@@ -1,6 +1,7 @@
 package io.github.shabbirflow.ironclad.engine;
 
 import io.github.shabbirflow.ironclad.sstable.SsTableWriter;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -57,7 +58,7 @@ public class GetBenchmark {
             Path path = directory.resolve(String.format("sstable-%06d.sst", file + 1));
             try (SsTableWriter writer = SsTableWriter.create(path)) {
                 for (int key = file; key < KEYS; key += FILES) {
-                    writer.add(key(key, ""), value);
+                    writer.add(new VersionedKey(key(key, ""), 1), value);
                 }
                 writer.finish();
             }

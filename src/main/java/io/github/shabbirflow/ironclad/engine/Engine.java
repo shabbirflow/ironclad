@@ -7,7 +7,9 @@ import io.github.shabbirflow.ironclad.sstable.SsTableWriter;
 import io.github.shabbirflow.ironclad.storage.EntryCursor;
 import io.github.shabbirflow.ironclad.storage.Memtable;
 import io.github.shabbirflow.ironclad.storage.MergingCursor;
+import io.github.shabbirflow.ironclad.storage.SkipList;
 import io.github.shabbirflow.ironclad.storage.StoredValue;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import io.github.shabbirflow.ironclad.wal.RecoveryResult;
 import io.github.shabbirflow.ironclad.wal.WalReader;
 import io.github.shabbirflow.ironclad.wal.WalRecord;
@@ -35,10 +37,13 @@ import java.util.regex.Pattern;
  * IN ONE LINE: the database itself — put, get and delete over a log, a memtable
  * and a stack of immutable files, surviving being killed at any moment.
  *
- * Invariant: a read returns the newest version of a key. The memtable is searched
- * first, then the SSTables newest to oldest, and a tombstone stops the search —
- * so a deleted key reads as absent even while older files still physically hold
- * its value.
+ * Nothing is ever overwritten. Every put and delete gets the next version number and
+ * is stored beside the versions before it.
+ *
+ * Invariant: a read as of version R returns the newest version of the key that is not
+ * above R. The memtable is searched first, then the SSTables newest to oldest, and a
+ * tombstone stops the search — so a deleted key reads as absent even while older
+ * versions of it are still there.
  *
  * Second invariant, the durable one: put and delete return only once the record is
  * on the disk. Anything this engine acknowledged is still there after a crash;
@@ -97,16 +102,22 @@ public final class Engine implements Closeable {
     /** Whether a flush may trigger a compaction. Only tests turn this off. */
     private final boolean autoCompact;
 
-    // Bumped by every change an open Scan could trip over: put, delete, a flush that
-    // writes, a compaction that merges. Each Scan remembers the value it started with
-    // and compares on every advance().
+    // The number of the newest write. Never reused, even across a restart: two writes with
+    // one number could not be told apart by any reader.
     //
-    // Java Memory Model: a plain int, not volatile, and the comparison is not
-    // synchronisation. Across threads there is no happens-before edge, so a writer's
-    // bump may never become visible to the scanning thread. This detects
-    // single-threaded misuse on a best-effort basis -- exactly what ArrayList's
-    // modCount does -- and guarantees nothing the day there are threads.
-    private int modificationCount;
+    // Java Memory Model: a plain long, so this is correct for one thread only. With two,
+    // both could read 7 and both hand out 8, and nothing would make one thread's update
+    // visible to the other.
+    private long lastVersion;
+
+    // Bumped by every compaction that merges, because it closes and deletes files an open
+    // Scan may be reading. Each Scan remembers the value it started with and compares on
+    // every advance(). Puts, deletes and flushes do not count: they only add versions, and
+    // a scan ignores any version newer than itself.
+    //
+    // Java Memory Model: a plain int again. Across threads the bump may never become
+    // visible to the scanning thread, so this only catches single-threaded misuse.
+    private int compactionCount;
 
     // Told each time a CrashPoint is reached. Does nothing except in the crash test,
     // where it kills the process on the spot.
@@ -137,10 +148,28 @@ public final class Engine implements Closeable {
         Engine engine = new Engine(directory, flushThresholdBytes, autoCompact, crashHook);
         engine.openExistingTables();
         engine.recovery = WalReader.replay(engine.logPath, engine.memtable);
+        engine.lastVersion = engine.highestVersionOnDisk();
         // Opened after replay, not before: replay truncates a torn tail, and a
         // writer appending at the same time would be writing past the truncation.
         engine.log = WalWriter.open(engine.logPath);
         return engine;
+    }
+
+    /**
+     * The highest version any file or the replayed log holds. Bugs live here: look only at
+     * the log and, after a flush has deleted it, numbering starts again from 1. New writes
+     * then sort as OLDER than what is on disk: scans miss them, and so do gets once merged.
+     */
+    private long highestVersionOnDisk() {
+        long highest = 0;                                 // an empty database: the first write is 1
+        for (SsTableReader table : tables) {
+            highest = Math.max(highest, table.maxVersion());
+        }
+        // A walk over the memtable, once per start: a full log is only ~17,000 entries.
+        for (SkipList.Entry<VersionedKey, StoredValue> entry : memtable) {
+            highest = Math.max(highest, entry.key().version());
+        }
+        return highest;
     }
 
     /**
@@ -188,9 +217,9 @@ public final class Engine implements Closeable {
     public void put(byte[] key, byte[] value) throws IOException {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
-        log.append(new WalRecord.Put(key, value));
-        memtable.put(key, value);
-        modificationCount++;                      // the memtable an open scan is reading just changed
+        VersionedKey versioned = nextVersionOf(key);
+        log.append(new WalRecord.Put(versioned, value));
+        memtable.put(versioned, value);
         flushIfFull();
     }
 
@@ -201,22 +230,47 @@ public final class Engine implements Closeable {
      */
     public void delete(byte[] key) throws IOException {
         Objects.requireNonNull(key, "key");
-        log.append(new WalRecord.Delete(key));
-        memtable.delete(key);
-        modificationCount++;                      // same: a delete is a write
+        VersionedKey versioned = nextVersionOf(key);
+        log.append(new WalRecord.Delete(versioned));
+        memtable.delete(versioned);
         flushIfFull();
     }
 
     /**
-     * The newest version of the key, or null if it is absent or deleted.
+     * Stamps a key with the next number. The counter moves BEFORE the write is attempted,
+     * so a write that fails halfway leaves a gap. A gap is harmless; moving it afterwards
+     * could give two different writes the same number.
+     */
+    private VersionedKey nextVersionOf(byte[] key) {
+        lastVersion++;
+        return new VersionedKey(key, lastVersion);
+    }
+
+    /** The number of the newest write. Pass it to get or scan later to read the database as it is now. */
+    public long lastVersion() {
+        return lastVersion;
+    }
+
+    /** The newest version of the key, or null if it is absent or deleted. */
+    public byte[] get(byte[] key) throws IOException {
+        return get(key, VersionedKey.LATEST);
+    }
+
+    /**
+     * The value the key had as of a version, or null if it was absent or deleted then.
      *
      * This method is the invariant. Memtable first, then files newest to oldest,
-     * stopping at the first answer that is not "never heard of it".
+     * stopping at the first answer that is not "no version that old here".
+     *
+     * Why stopping is right: a flush moves a whole memtable at once, so every version in
+     * a newer place is higher than every version in an older one. The first place holding
+     * a version not above asOf therefore holds the highest such version. (After a crash
+     * an older file may hold copies of a newer one's entries. A copy is the same answer.)
      */
-    public byte[] get(byte[] key) throws IOException {
+    public byte[] get(byte[] key, long asOf) throws IOException {
         Objects.requireNonNull(key, "key");
 
-        StoredValue inMemory = memtable.get(key);
+        StoredValue inMemory = memtable.get(key, asOf);
         if (inMemory != null) {
             // The memtable has spoken, and it is newer than every file by
             // construction. A tombstone here means absent; no file is consulted.
@@ -227,8 +281,8 @@ public final class Engine implements Closeable {
         }
 
         for (SsTableReader table : tables) {        // newest to oldest
-            switch (table.get(key)) {
-                // Found: the newest file holding the key wins, and we are in it.
+            switch (table.get(key, asOf)) {
+                // Found: the newest file with a version old enough wins, and we are in it.
                 case Lookup.Found found -> {
                     return found.value();
                 }
@@ -238,8 +292,9 @@ public final class Engine implements Closeable {
                 case Lookup.Deleted ignored -> {
                     return null;
                 }
-                // Never held this key: keep going. Collapsing this case into
-                // Deleted is the same bug seen from the other side.
+                // No version old enough here: keep going. It may hold only versions from
+                // this reader's future, with the right one in an older file. Collapsing
+                // this case into Deleted is the same bug seen from the other side.
                 case Lookup.NotInThisFile ignored -> {
                 }
             }
@@ -247,33 +302,37 @@ public final class Engine implements Closeable {
         return null;        // nowhere at all
     }
 
+    /** Every live key in [from, to) as the database is right now. See the method below. */
+    public Scan scan(byte[] from, byte[] to) throws IOException {
+        return scan(from, to, lastVersion);
+    }
+
     /**
-     * Every live key in [from, to), ascending. A null from starts at the first key;
-     * a null to runs to the last. Deleted keys are never returned, and the newest
-     * version of every key wins, wherever it lives.
+     * Every key in [from, to) that was live as of a version, ascending, with the value it
+     * had then. A null from starts at the first key; a null to runs to the last.
+     *
+     * Frozen: puts, deletes and flushes made while the scan is open do not change what it
+     * returns. Only a compaction ends it, by deleting files it reads: the next advance()
+     * then throws ConcurrentModificationException. Start again with the same version to
+     * get the same answer.
      *
      * Lazy: the scan reads only as it is driven and holds one entry per source in
      * memory, so scanning the whole database costs constant memory.
-     *
-     * Writing to the engine while a scan is open -- put, delete, a flush, a
-     * compaction -- makes that scan's next advance() throw
-     * ConcurrentModificationException. Start a new scan to see the new state.
      */
-    public Scan scan(byte[] from, byte[] to) throws IOException {
-        // Newest first, because MergingCursor's order IS age. The memtable holds the
-        // most recent writes of all, so it goes first; `tables` is already newest to
-        // oldest. Bugs live here: get this order wrong and overwritten keys read stale.
-        List<EntryCursor> newestFirst = new ArrayList<>(tables.size() + 1);
-        newestFirst.add(memtable.cursor(from));
+    public Scan scan(byte[] from, byte[] to, long asOf) throws IOException {
+        List<EntryCursor> sources = new ArrayList<>(tables.size() + 1);
+        sources.add(memtable.cursor(from));
         for (SsTableReader table : tables) {
-            newestFirst.add(table.cursor(from));     // seeks: one block read, not a walk from the start
+            sources.add(table.cursor(from));         // seeks: one block read, not a walk from the start
         }
-        return new Scan(this, new MergingCursor(newestFirst), to);
+        // Capped at the newest write there is. Otherwise a scan "as of LATEST" would let in
+        // writes made after it began, and would not be frozen at all.
+        return new Scan(this, new MergingCursor(sources), to, Math.min(asOf, lastVersion));
     }
 
-    /** Package-private: only Scan needs it, to notice a write that happened under it. */
-    int modificationCount() {
-        return modificationCount;
+    /** Package-private: only Scan needs it, to notice its files being deleted under it. */
+    int compactionCount() {
+        return compactionCount;
     }
 
     private void flushIfFull() throws IOException {
@@ -290,11 +349,8 @@ public final class Engine implements Closeable {
      */
     public Optional<SsTableInfo> flush() throws IOException {
         if (memtable.isEmpty()) {
-            return Optional.empty();              // nothing changes, so open scans stay valid
+            return Optional.empty();
         }
-        // Counted before the work, not after: if the flush fails halfway, the state is
-        // already not what an open scan started from.
-        modificationCount++;
 
         Path published = directory.resolve(String.format(TABLE_FORMAT, nextTableNumber));
         Path temporary = directory.resolve(published.getFileName() + TEMP_SUFFIX);
@@ -329,7 +385,7 @@ public final class Engine implements Closeable {
         log = WalWriter.open(logPath);
 
         // 5. A fresh memtable, not a cleared one, so there is no moment where it is
-        //    half-emptied. Bugs live here the day a second thread exists: a write
+        //    half-emptied, and an open scan keeps walking the old one. Bugs live here the day a second thread exists: a write
         //    landing between steps 1 and 4 goes into a log that is about to be
         //    deleted and is not in the new file either. Concurrency needs the
         //    memtable frozen and a new log opened *before* step 1.
@@ -348,9 +404,8 @@ public final class Engine implements Closeable {
      * Merges a run of similarly sized files into one, if the policy finds a run
      * worth merging. Returns what was written, or empty when nothing was done.
      *
-     * Invariant: the merged file answers every read identically to the files it
-     * replaced, and a tombstone is dropped only when no file outside the run could
-     * still hold that key.
+     * Invariant: the merged file answers every read, as of every version, identically to
+     * the files it replaced. So it keeps every version and every tombstone.
      */
     public Optional<SsTableInfo> compact() throws IOException {
         // The policy thinks in age order, oldest first; `tables` is newest first.
@@ -367,16 +422,9 @@ public final class Engine implements Closeable {
             return Optional.empty();              // nothing merged, so open scans stay valid
         }
         // About to close and delete files that open scans hold cursors into.
-        modificationCount++;
+        compactionCount++;
         CompactionPolicy.Run run = planned.get();
         List<SsTableReader> inputs = new ArrayList<>(oldestFirst.subList(run.from(), run.to()));
-
-        // Bugs live here, and this is the subtle line of the milestone. A tombstone
-        // may only be dropped when the run starts at the OLDEST file, because only
-        // then is there nothing older left to hold the value the tombstone hides.
-        // Drop it with an older file still present and the next read falls through
-        // to that file and resurrects the key.
-        boolean mayDropTombstones = run.from() == 0;
 
         // The output takes the oldest input's NAME, so it sorts as older than every
         // input still waiting to be deleted. While they are all present they answer
@@ -386,7 +434,7 @@ public final class Engine implements Closeable {
         Path published = inputs.get(0).path();
         Path temporary = directory.resolve(published.getFileName() + TEMP_SUFFIX);
 
-        SsTableInfo info = merge(inputs, temporary, mayDropTombstones);
+        SsTableInfo info = merge(inputs, temporary);
         crashHook.accept(CrashPoint.COMPACT_BEFORE_RENAME);
 
         // Every input reader closes BEFORE the file operations. Windows refuses to
@@ -435,30 +483,24 @@ public final class Engine implements Closeable {
     }
 
     /**
-     * Streams several sorted files into one sorted file, newest version of each key
-     * winning.
+     * Streams several sorted files into one sorted file, every version included.
      *
-     * The merging itself lives in MergingCursor, shared with range scans. What stays
-     * here is the one thing only compaction knows: what to do with a tombstone.
+     * Nothing is dropped, because there is no way yet to know which old versions someone
+     * may still ask for. A tombstone goes with them: drop dog @5 = deleted while dog @2 is
+     * still in the file, and the deleted dog comes back. The price is that overwritten and
+     * deleted data stays on disk.
      */
-    private static SsTableInfo merge(List<SsTableReader> inputs, Path path,
-                                     boolean mayDropTombstones) throws IOException {
-        // inputs arrive oldest first; MergingCursor needs newest first, because its
-        // array order is the only thing that decides who wins a duplicate key.
-        List<EntryCursor> newestFirst = new ArrayList<>(inputs.size());
-        for (int i = inputs.size() - 1; i >= 0; i--) {
-            newestFirst.add(inputs.get(i).cursor());
+    private static SsTableInfo merge(List<SsTableReader> inputs, Path path) throws IOException {
+        List<EntryCursor> sources = new ArrayList<>(inputs.size());
+        for (SsTableReader input : inputs) {
+            sources.add(input.cursor());
         }
-        MergingCursor merged = new MergingCursor(newestFirst);
+        MergingCursor merged = new MergingCursor(sources);
 
         try (SsTableWriter writer = SsTableWriter.create(path)) {
             while (merged.hasEntry()) {
                 if (merged.isTombstone()) {
-                    // Keeping it is always safe; dropping it is only safe when
-                    // nothing older than this run exists. See the caller.
-                    if (!mayDropTombstones) {
-                        writer.addTombstone(merged.key());
-                    }
+                    writer.addTombstone(merged.key());
                 } else {
                     writer.add(merged.key(), merged.value());
                 }

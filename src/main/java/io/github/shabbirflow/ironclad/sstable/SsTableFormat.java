@@ -16,14 +16,24 @@ import java.nio.charset.StandardCharsets;
  *
  * An entry:
  *
- *   [ kind : 1 ][ keyLen : varint ][ key ][ valueLen : varint ][ value ]
- *   kind 1 = value, kind 2 = tombstone, which stops after the key
+ *   [ kind : 1 ][ keyLen : varint ][ key ][ version : 8 ][ valueLen : varint ][ value ]
+ *   kind 1 = value, kind 2 = tombstone, which stops after the version
  *
- * An index entry, one per data block:
+ * The index block, one row per data block:
  *
- *   [ keyLen : varint ][ first key of the block ][ offset : 8 ][ length : 4 ]
+ *   [ maxVersion : 8 ][ row ][ row ] ... [ crc32c : 4 ]
+ *   a row: [ keyLen : varint ][ LAST key of the block ][ its version : 8 ][ offset : 8 ][ length : 4 ]
  *
- * The bloom filter, one per file, covering every key including tombstones:
+ * Why the last key and not the first: a read wants the first entry at or after
+ * alice @4. That entry is in the first block whose last key is not before alice @4,
+ * always. With first keys it could also be at the start of the following block, and
+ * a lookup would sometimes need two disk reads instead of one.
+ *
+ * Why maxVersion is in here and not in the footer: the footer has no checksum. A
+ * maxVersion that read too low would make the engine hand out numbers already used.
+ *
+ * The bloom filter, one per file, covering every user key including deleted ones. It
+ * knows nothing about versions, because "is alice in this file?" has no version in it:
  *
  *   [ bitCount : 4 ][ hashCount : 1 ][ bits ][ crc32c : 4 ]
  *
@@ -59,7 +69,7 @@ public final class SsTableFormat {
      * not know refuses loudly, instead of misparsing one field and returning a key
      * that is half of one key and half of another.
      */
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
 
     /**
      * indexOffset(8) + indexLength(4) + filterOffset(8) + filterLength(4) +

@@ -36,7 +36,7 @@ class SkipListTest {
     /** Catches: a stored key that cannot be found again. The simplest thing that could break. */
     @Test
     void storesAndFindsAValue() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         list.put(b("k"), b("v"));
 
         assertThat(s(list.get(b("k")))).isEqualTo("v");
@@ -46,7 +46,7 @@ class SkipListTest {
     /** Catches: a missing key returning something, or throwing. */
     @Test
     void missingKeyIsNull() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         list.put(b("a"), b("1"));
 
         assertThat(list.get(b("zzz"))).isNull();
@@ -56,7 +56,7 @@ class SkipListTest {
     /** Catches: a second put inserting a duplicate node instead of replacing the value. */
     @Test
     void secondPutOverwritesTheValueAndDoesNotGrow() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         list.put(b("k"), b("old"));
         list.put(b("k"), b("new"));
 
@@ -67,7 +67,7 @@ class SkipListTest {
     /** Catches: iteration in insertion order instead of key order, which would break every flush. */
     @Test
     void iteratesInKeyOrderWhateverTheInsertionOrder() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         for (String key : List.of("queen", "ace", "jack", "king", "ten")) {
             list.put(b(key), b(key.substring(0, 1)));
         }
@@ -85,7 +85,7 @@ class SkipListTest {
      */
     @Test
     void ordersBytesAsUnsignedValues() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         byte[] low = {0x01};
         byte[] high = {(byte) 0x80};      // 128 unsigned, -128 signed
         list.put(high, b("high"));
@@ -105,7 +105,7 @@ class SkipListTest {
     @Test
     void agreesWithTreeMapOnRandomOperations() {
         Random random = new Random(20261005L);
-        SkipList<byte[]> list = new SkipList<>(new Random(7L));
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned, new Random(7L));
         TreeMap<String, String> oracle = new TreeMap<>();
 
         for (int i = 0; i < 20_000; i++) {
@@ -135,7 +135,7 @@ class SkipListTest {
     /** Catches: keys sharing a prefix colliding, or a wrong length comparison. */
     @Test
     void shorterKeySortsBeforeItsOwnPrefixExtension() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         for (String key : List.of("user", "user:1", "user:10", "user:2", "us")) {
             list.put(b(key), b("x"));
         }
@@ -150,7 +150,7 @@ class SkipListTest {
     @Test
     void matchesTreeMapOrderingForByteArrayKeys() {
         TreeMap<byte[], String> oracle = new TreeMap<>(Arrays::compareUnsigned);
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         for (int i = 0; i < 200; i++) {
             byte[] key = {(byte) (i * 37 % 256)};
             oracle.put(key, "v" + i);
@@ -168,13 +168,13 @@ class SkipListTest {
     /** Catches: a plain for-each loop missing entries, or visiting them out of order. */
     @Test
     void worksInAPlainForEachLoop() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         for (String key : List.of("delta", "alpha", "charlie", "bravo")) {
             list.put(b(key), b(key.toUpperCase()));
         }
 
         List<String> seen = new ArrayList<>();
-        for (SkipList.Entry<byte[]> entry : list) {          // no lambda in sight
+        for (SkipList.Entry<byte[], byte[]> entry : list) {          // no lambda in sight
             seen.add(s(entry.key()) + "=" + s(entry.value()));
         }
 
@@ -184,7 +184,7 @@ class SkipListTest {
     /** Catches: an iterator that runs off the end quietly instead of saying so. */
     @Test
     void iteratorOnAnEmptyListHasNothing() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
 
         assertThat(list.iterator().hasNext()).isFalse();
         assertThatExceptionOfType(NoSuchElementException.class)
@@ -194,7 +194,7 @@ class SkipListTest {
     /** Catches: a delete that leaves the key findable, or breaks the lane-0 chain. */
     @Test
     void removeUnlinksTheKey() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         for (String key : List.of("a", "b", "c")) {
             list.put(b(key), b(key));
         }
@@ -211,7 +211,7 @@ class SkipListTest {
     /** Catches: removing something absent reporting success, or corrupting the list. */
     @Test
     void removingAMissingKeyChangesNothing() {
-        SkipList<byte[]> list = new SkipList<>();
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned);
         list.put(b("a"), b("1"));
 
         assertThat(list.remove(b("nope"))).isNull();
@@ -222,7 +222,7 @@ class SkipListTest {
     /** Catches: a removed node's tower left dangling, so the key cannot be re-inserted. */
     @Test
     void keyCanBeReinsertedAfterRemoval() {
-        SkipList<byte[]> list = new SkipList<>(new Random(99L));
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned, new Random(99L));
         for (int i = 0; i < 200; i++) {
             list.put(b("k" + i), b("v" + i));
         }
@@ -246,7 +246,7 @@ class SkipListTest {
     @Test
     void agreesWithTreeMapOnRandomPutsGetsAndRemoves() {
         Random ops = new Random(31337L);
-        SkipList<byte[]> list = new SkipList<>(new Random(11L));
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned, new Random(11L));
         TreeMap<String, String> oracle = new TreeMap<>();
 
         for (int i = 0; i < 30_000; i++) {
@@ -274,17 +274,29 @@ class SkipListTest {
                 .toList());
     }
 
+    /** Catches: a seek stopping one entry early or late, or inventing an entry past the end. */
+    @Test
+    void seekLandsOnTheFirstEntryAtOrAfterTheTarget() {
+        SkipList<byte[], String> list = new SkipList<>(Arrays::compareUnsigned);
+        list.put(b("apple"), "1");
+        list.put(b("cherry"), "2");
+
+        assertThat(list.seek(b("apple")).value()).isEqualTo("1");       // exact
+        assertThat(list.seek(b("banana")).value()).isEqualTo("2");      // between two keys: the next one
+        assertThat(list.seek(b("zzz"))).isNull();                       // past everything
+    }
+
     // ---- milestone 1.8: starting a walk in the middle ----
 
     /** Catches: a start key that exists being skipped over. */
     @Test
     void iteratorFromAnExactKeyStartsOnThatKey() {
-        SkipList<String> list = new SkipList<>();
+        SkipList<byte[], String> list = new SkipList<>(Arrays::compareUnsigned);
         for (int i = 0; i < 1000; i++) {
             list.put(b(String.format("key%05d", i)), "v" + i);
         }
 
-        Iterator<SkipList.Entry<String>> it = list.iterator(b("key00500"));
+        Iterator<SkipList.Entry<byte[], String>> it = list.iterator(b("key00500"));
 
         assertThat(it.hasNext()).isTrue();
         assertThat(s(it.next().key())).isEqualTo("key00500");
@@ -296,12 +308,12 @@ class SkipListTest {
      */
     @Test
     void iteratorFromAMissingKeyStartsOnTheNextKeyAbove() {
-        SkipList<String> list = new SkipList<>();
+        SkipList<byte[], String> list = new SkipList<>(Arrays::compareUnsigned);
         list.put(b("apple"), "1");
         list.put(b("cherry"), "2");
         list.put(b("date"), "3");
 
-        Iterator<SkipList.Entry<String>> it = list.iterator(b("banana"));
+        Iterator<SkipList.Entry<byte[], String>> it = list.iterator(b("banana"));
 
         assertThat(s(it.next().key())).isEqualTo("cherry");
     }
@@ -309,7 +321,7 @@ class SkipListTest {
     /** Catches: walking off the end returning entries, or throwing instead of ending. */
     @Test
     void iteratorFromAboveEveryKeyIsEmpty() {
-        SkipList<String> list = new SkipList<>();
+        SkipList<byte[], String> list = new SkipList<>(Arrays::compareUnsigned);
         list.put(b("apple"), "1");
         list.put(b("cherry"), "2");
 
@@ -323,19 +335,19 @@ class SkipListTest {
      */
     @Test
     void iteratorFromNullWalksEverythingJustLikeTheNoArgumentIterator() {
-        SkipList<String> list = new SkipList<>();
+        SkipList<byte[], String> list = new SkipList<>(Arrays::compareUnsigned);
         for (int i = 0; i < 500; i++) {
             list.put(b(String.format("key%05d", i)), "v" + i);
         }
 
         List<String> viaNull = new ArrayList<>();
-        Iterator<SkipList.Entry<String>> it = list.iterator(null);
+        Iterator<SkipList.Entry<byte[], String>> it = list.iterator(null);
         while (it.hasNext()) {
             viaNull.add(s(it.next().key()));
         }
 
         List<String> viaNoArgument = new ArrayList<>();
-        for (SkipList.Entry<String> entry : list) {
+        for (SkipList.Entry<byte[], String> entry : list) {
             viaNoArgument.add(s(entry.key()));
         }
 
@@ -353,7 +365,7 @@ class SkipListTest {
      */
     @Test
     void iteratorFromAgreesWithTreeMapTailMapForEveryProbe() {
-        SkipList<String> list = new SkipList<>();
+        SkipList<byte[], String> list = new SkipList<>(Arrays::compareUnsigned);
         TreeMap<String, String> oracle = new TreeMap<>();
         Random random = new Random(1808);
 
@@ -369,7 +381,7 @@ class SkipListTest {
             String from = String.format("key%06d", random.nextInt(10_200));
 
             List<String> actual = new ArrayList<>();
-            Iterator<SkipList.Entry<String>> it = list.iterator(b(from));
+            Iterator<SkipList.Entry<byte[], String>> it = list.iterator(b(from));
             while (it.hasNext()) {
                 actual.add(s(it.next().key()));
             }

@@ -5,13 +5,17 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * IN ONE LINE: proves that a delete is stored rather than erased, and that the
- * byte total the flush threshold depends on actually tracks reality.
+ * IN ONE LINE: proves that every version is kept, that a delete is stored rather than
+ * erased, and that the byte total the flush threshold depends on tracks reality.
  *
  * The skip list's own tests cover ordering and lookup. These cover only what the
  * memtable adds on top: the meaning of a delete, and the accounting.
@@ -26,27 +30,94 @@ class MemtableTest {
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
-    private static String valueOf(Memtable memtable, String key) {
-        StoredValue stored = memtable.get(b(key));
-        return stored instanceof StoredValue.Value value ? s(value.bytes()) : null;
+    private static VersionedKey at(String key, long version) {
+        return new VersionedKey(b(key), version);
+    }
+
+    /** What a read as of this version finds: the value, "TOMB" for a delete, null for "not here". */
+    private static String read(Memtable memtable, String key, long asOf) {
+        return switch (memtable.get(b(key), asOf)) {
+            case null -> null;
+            case StoredValue.Value value -> s(value.bytes());
+            case StoredValue.Tombstone ignored -> "TOMB";
+        };
     }
 
     /** Catches: nothing working at all. */
     @Test
     void storesAndReturnsAValue() {
         Memtable memtable = new Memtable();
-        memtable.put(b("k"), b("v"));
+        memtable.put(at("k", 1), b("v"));
 
-        assertThat(valueOf(memtable, "k")).isEqualTo("v");
+        assertThat(read(memtable, "k", VersionedKey.LATEST)).isEqualTo("v");
+    }
+
+    /** Catches: a second write replacing the first, which would destroy what older readers still need. */
+    @Test
+    void aSecondVersionIsKeptBesideTheFirst() {
+        Memtable memtable = new Memtable();
+        memtable.put(at("alice", 2), b("100"));
+        memtable.put(at("alice", 3), b("70"));
+
+        assertThat(memtable.size()).isEqualTo(2);
+        assertThat(read(memtable, "alice", 2)).isEqualTo("100");      // the past has not changed
+        assertThat(read(memtable, "alice", 3)).isEqualTo("70");
+    }
+
+    /** Catches: a read seeing the future, or answering with a neighbouring key's value. */
+    @Test
+    void aReadSeesTheNewestVersionNotAboveItsOwn() {
+        Memtable memtable = new Memtable();
+        memtable.put(at("bob", 1), b("50"));
+        memtable.put(at("alice", 2), b("100"));
+        memtable.put(at("alice", 3), b("70"));
+        memtable.put(at("bob", 4), b("80"));
+        memtable.delete(at("alice", 5));
+
+        assertThat(read(memtable, "alice", 5)).isEqualTo("TOMB");
+        assertThat(read(memtable, "alice", 4)).isEqualTo("70");       // the delete at 5 has not happened yet
+        assertThat(read(memtable, "alice", 1)).isNull();              // lands on bob @4, which is not alice
+        assertThat(read(memtable, "bob", 3)).isEqualTo("50");
+        assertThat(read(memtable, "bob", 0)).isNull();                // runs off the end
+    }
+
+    /** Catches: key lengths, prefixes and version orders the hand-written table did not think of. */
+    @Test
+    void agreesWithASimpleModelAtEveryVersion() {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        String[] keys = {"", "a", "aa", "ab", "a\0", "a\0b", "b"};    // prefixes of each other on purpose
+        Memtable memtable = new Memtable(new Random(seed));
+        // The model: per key, version -> value. floorEntry(v) is "the highest version not above v".
+        Map<String, TreeMap<Long, String>> model = new HashMap<>();
+
+        for (long version = 1; version <= 2_000; version++) {
+            String key = keys[random.nextInt(keys.length)];
+            boolean delete = random.nextInt(4) == 0;
+            if (delete) {
+                memtable.delete(at(key, version));
+            } else {
+                memtable.put(at(key, version), b("v" + version));
+            }
+            model.computeIfAbsent(key, k -> new TreeMap<>()).put(version, delete ? "TOMB" : "v" + version);
+        }
+
+        for (String key : keys) {
+            for (long asOf = 0; asOf <= 2_001; asOf++) {
+                Map.Entry<Long, String> expected = model.getOrDefault(key, new TreeMap<>()).floorEntry(asOf);
+                assertThat(read(memtable, key, asOf)).as("seed %d, key '%s' as of %d", seed, key, asOf)
+                        .isEqualTo(expected == null ? null : expected.getValue());
+            }
+        }
     }
 
     /** Catches: a key nobody wrote reporting anything other than "never heard of it". */
     @Test
     void anUnwrittenKeyIsNull() {
         Memtable memtable = new Memtable();
-        memtable.put(b("a"), b("1"));
+        memtable.put(at("a", 1), b("1"));
 
-        assertThat(memtable.get(b("zzz"))).isNull();
+        assertThat(memtable.get(b("zzz"), VersionedKey.LATEST)).isNull();
     }
 
     /**
@@ -58,13 +129,13 @@ class MemtableTest {
     @Test
     void aDeleteStoresATombstoneRatherThanErasingTheKey() {
         Memtable memtable = new Memtable();
-        memtable.put(b("k"), b("v"));
+        memtable.put(at("k", 1), b("v"));
 
-        memtable.delete(b("k"));
+        memtable.delete(at("k", 2));
 
-        assertThat(memtable.get(b("k"))).isEqualTo(StoredValue.TOMBSTONE);
-        assertThat(memtable.get(b("k"))).isNotNull();       // the distinction that matters
-        assertThat(memtable.size()).isEqualTo(1);           // a tombstone is an entry
+        assertThat(memtable.get(b("k"), 2)).isEqualTo(StoredValue.TOMBSTONE);   // not null: "deleted"
+        assertThat(memtable.size()).isEqualTo(2);                               // a tombstone is an entry
+        assertThat(read(memtable, "k", 1)).isEqualTo("v");                      // before the delete it was there
     }
 
     /**
@@ -76,9 +147,9 @@ class MemtableTest {
     void deletingAKeyThatWasNeverHereStillRecordsATombstone() {
         Memtable memtable = new Memtable();
 
-        memtable.delete(b("stranger"));
+        memtable.delete(at("stranger", 1));
 
-        assertThat(memtable.get(b("stranger"))).isEqualTo(StoredValue.TOMBSTONE);
+        assertThat(memtable.get(b("stranger"), 1)).isEqualTo(StoredValue.TOMBSTONE);
         assertThat(memtable.size()).isEqualTo(1);
     }
 
@@ -86,16 +157,17 @@ class MemtableTest {
     @Test
     void iterationIsOrderedAndIncludesTombstones() {
         Memtable memtable = new Memtable();
-        memtable.put(b("pear"), b("P"));
-        memtable.delete(b("apple"));
-        memtable.put(b("fig"), b("F"));
+        memtable.put(at("pear", 1), b("P"));
+        memtable.delete(at("apple", 2));
+        memtable.put(at("fig", 3), b("F"));
+        memtable.put(at("pear", 4), b("P2"));
 
         List<String> seen = new ArrayList<>();
-        for (SkipList.Entry<StoredValue> entry : memtable) {
-            seen.add(s(entry.key()) + (entry.value() instanceof StoredValue.Value ? "=value" : "=gone"));
+        for (SkipList.Entry<VersionedKey, StoredValue> entry : memtable) {
+            seen.add(entry.key() + (entry.value() instanceof StoredValue.Value ? "=value" : "=gone"));
         }
 
-        assertThat(seen).containsExactly("apple=gone", "fig=value", "pear=value");
+        assertThat(seen).containsExactly("apple@2=gone", "fig@3=value", "pear@4=value", "pear@1=value");
     }
 
     /** Catches: byte accounting drifting, which would make flush timing a lottery. */
@@ -104,38 +176,40 @@ class MemtableTest {
         Memtable memtable = new Memtable();
         assertThat(memtable.sizeInBytes()).isZero();
 
-        memtable.put(b("key"), b("value"));          // 3 + 5 bytes of payload
+        memtable.put(at("key", 1), b("value"));      // 3 + 5 bytes of payload
 
         assertThat(memtable.sizeInBytes()).isEqualTo(3 + 5 + Memtable.ENTRY_OVERHEAD_BYTES);
     }
 
-    /**
-     * Catches: an overwrite charging for a whole second entry. Fifty thousand
-     * updates of one key would then look like fifty thousand keys and flush a
-     * file holding one.
-     */
+    /** Catches: a second version counted as free, so a hot key fills the heap without ever flushing. */
     @Test
-    void overwritingAKeyOnlyMovesTheTotalByTheDifferenceInValues() {
+    void aSecondVersionIsChargedAsAWholeEntry() {
         Memtable memtable = new Memtable();
-        memtable.put(b("key"), b("short"));
+        memtable.put(at("key", 1), b("value"));
+        memtable.put(at("key", 2), b("value"));
+
+        assertThat(memtable.sizeInBytes()).isEqualTo(2 * (3 + 5 + Memtable.ENTRY_OVERHEAD_BYTES));
+    }
+
+    /** Catches: the same version written twice being charged twice, though it holds one entry. */
+    @Test
+    void rewritingTheSameVersionOnlyMovesTheTotalByTheDifferenceInValues() {
+        Memtable memtable = new Memtable();
+        memtable.put(at("key", 1), b("short"));
         long afterFirst = memtable.sizeInBytes();
 
-        memtable.put(b("key"), b("much-longer"));
+        memtable.put(at("key", 1), b("much-longer"));
 
         assertThat(memtable.sizeInBytes()).isEqualTo(afterFirst + "much-longer".length() - "short".length());
         assertThat(memtable.size()).isEqualTo(1);
     }
 
-    /** Catches: a tombstone still being charged for the value it replaced. */
+    /** Catches: deletes counted as free, so a workload of nothing but deletes would never flush. */
     @Test
-    void deletingAnExistingKeyGivesBackTheValueBytesButNotTheEntry() {
+    void aTombstoneIsChargedForItsKeyAndOverhead() {
         Memtable memtable = new Memtable();
-        memtable.put(b("key"), b("value"));
+        memtable.delete(at("key", 1));
 
-        memtable.delete(b("key"));
-
-        // The key, the node and the tower are all still there; only the five bytes
-        // of value went away.
         assertThat(memtable.sizeInBytes()).isEqualTo(3 + Memtable.ENTRY_OVERHEAD_BYTES);
     }
 
@@ -145,18 +219,18 @@ class MemtableTest {
         Memtable memtable = new Memtable();
         assertThat(memtable.isEmpty()).isTrue();
 
-        memtable.delete(b("k"));          // a delete alone is still something to flush
+        memtable.delete(at("k", 1));      // a delete alone is still something to flush
 
         assertThat(memtable.isEmpty()).isFalse();
     }
 
     // ---- milestone 1.8: the memtable as a merge source ----
 
-    /** Drives a cursor to the end, rendering each entry as "key=value" or "key=TOMB". */
+    /** Drives a cursor to the end, rendering each entry as "key@version=value" or "...=TOMB". */
     private static List<String> drain(EntryCursor cursor) throws IOException {
         List<String> out = new ArrayList<>();
         while (cursor.hasEntry()) {
-            out.add(s(cursor.key()) + "=" + (cursor.isTombstone() ? "TOMB" : s(cursor.value())));
+            out.add(cursor.key() + "=" + (cursor.isTombstone() ? "TOMB" : s(cursor.value())));
             cursor.advance();
         }
         return out;
@@ -170,13 +244,14 @@ class MemtableTest {
     @Test
     void aCursorStartsAtTheGivenKeyAndReportsTombstones() throws IOException {
         Memtable memtable = new Memtable();
-        memtable.put(b("apple"), b("1"));
-        memtable.put(b("banana"), b("2"));
-        memtable.put(b("cherry"), b("3"));
-        memtable.put(b("date"), b("4"));
-        memtable.delete(b("cherry"));
+        memtable.put(at("apple", 1), b("1"));
+        memtable.put(at("banana", 2), b("2"));
+        memtable.put(at("date", 3), b("4"));
+        memtable.delete(at("cherry", 4));
+        memtable.put(at("banana", 5), b("22"));
 
-        assertThat(drain(memtable.cursor(b("b")))).containsExactly("banana=2", "cherry=TOMB", "date=4");
+        assertThat(drain(memtable.cursor(b("b"))))
+                .containsExactly("banana@5=22", "banana@2=2", "cherry@4=TOMB", "date@3=4");
     }
 
     /**
@@ -187,18 +262,18 @@ class MemtableTest {
     @Test
     void aCursorCanBeReadRepeatedlyBeforeItAdvances() throws IOException {
         Memtable memtable = new Memtable();
-        memtable.put(b("a"), b("1"));
-        memtable.put(b("b"), b("2"));
+        memtable.put(at("a", 1), b("1"));
+        memtable.put(at("b", 2), b("2"));
 
         EntryCursor cursor = memtable.cursor(null);
-        assertThat(s(cursor.key())).isEqualTo("a");
-        assertThat(s(cursor.key())).isEqualTo("a");          // looking again does not move it
+        assertThat(cursor.key()).isEqualTo(at("a", 1));
+        assertThat(cursor.key()).isEqualTo(at("a", 1));      // looking again does not move it
         assertThat(s(cursor.value())).isEqualTo("1");
         assertThat(s(cursor.value())).isEqualTo("1");
         assertThat(cursor.isTombstone()).isFalse();
 
         cursor.advance();                                     // only this moves it
-        assertThat(s(cursor.key())).isEqualTo("b");
+        assertThat(cursor.key()).isEqualTo(at("b", 2));
     }
 
     /** Catches: an empty memtable, or a start past every key, reporting an entry. */
@@ -207,7 +282,7 @@ class MemtableTest {
         Memtable memtable = new Memtable();
         assertThat(memtable.cursor(null).hasEntry()).isFalse();
 
-        memtable.put(b("apple"), b("1"));
+        memtable.put(at("apple", 1), b("1"));
         assertThat(memtable.cursor(b("zzz")).hasEntry()).isFalse();
     }
 }

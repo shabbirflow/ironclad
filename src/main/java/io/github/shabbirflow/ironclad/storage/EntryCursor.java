@@ -12,7 +12,8 @@ import java.io.IOException;
  * so it cannot be looked at twice.
  *
  * Contract for every implementation:
- *   - entries come out in strictly ascending unsigned key order, each key once;
+ *   - entries come out in strictly ascending VersionedKey order: by user key, and newest
+ *     version first within one;
  *   - arrays returned by key() and value() stay valid after advance(). Never reuse
  *     or overwrite them. Bugs live here: the merge keeps one source's key() while it
  *     advances the others, so a cursor that recycled its key buffer for speed would
@@ -23,8 +24,8 @@ public interface EntryCursor {
     /** False once the source is exhausted; the other getters are then meaningless. */
     boolean hasEntry();
 
-    /** The current key. Only valid while hasEntry() is true. */
-    byte[] key();
+    /** The current key and version. Only valid while hasEntry() is true. */
+    VersionedKey key();
 
     /** The current value, or null when the current entry is a tombstone. */
     byte[] value();

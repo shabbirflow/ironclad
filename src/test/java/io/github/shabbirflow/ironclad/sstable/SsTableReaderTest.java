@@ -1,5 +1,6 @@
 package io.github.shabbirflow.ironclad.sstable;
 
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -40,11 +41,24 @@ class SsTableReaderTest {
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
+    private static String s(VersionedKey key) {
+        return s(key.userKey());
+    }
+
+    /** Version 1 of a key, for the tests that do not care about versions. */
+    private static VersionedKey k(String key) {
+        return new VersionedKey(b(key), 1);
+    }
+
+    private static Lookup latest(SsTableReader reader, byte[] key) throws IOException {
+        return reader.get(key, VersionedKey.LATEST);
+    }
+
     /** Writes keyNNNNN -> value-NNNNN for i in [0, count). */
     private void writeNumberedKeys(int count) throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (int i = 0; i < count; i++) {
-                writer.add(b(String.format("key%05d", i)), b("value-" + i));
+                writer.add(k(String.format("key%05d", i)), b("value-" + i));
             }
             writer.finish();
         }
@@ -54,13 +68,13 @@ class SsTableReaderTest {
     @Test
     void findsAKeyInASingleBlockFile() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("alpha"), b("1"));
-            writer.add(b("beta"), b("2"));
+            writer.add(k("alpha"), b("1"));
+            writer.add(k("beta"), b("2"));
             writer.finish();
         }
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("beta"))).isInstanceOfSatisfying(Lookup.Found.class,
+            assertThat(latest(reader, b("beta"))).isInstanceOfSatisfying(Lookup.Found.class,
                     found -> assertThat(s(found.value())).isEqualTo("2"));
         }
     }
@@ -77,7 +91,7 @@ class SsTableReaderTest {
             assertThat(reader.blockCount()).isGreaterThan(1);       // it really did split
 
             for (int i = 0; i < 2_000; i++) {
-                Lookup result = reader.get(b(String.format("key%05d", i)));
+                Lookup result = latest(reader, b(String.format("key%05d", i)));
                 assertThat(result)
                         .describedAs("key%05d", i)
                         .isInstanceOfSatisfying(Lookup.Found.class,
@@ -96,7 +110,7 @@ class SsTableReaderTest {
 
         try (SsTableReader reader = SsTableReader.open(table())) {
             long before = reader.blockReads();
-            reader.get(b("key01234"));
+            latest(reader, b("key01234"));
 
             assertThat(reader.blockReads() - before).isEqualTo(1);
         }
@@ -106,13 +120,13 @@ class SsTableReaderTest {
     @Test
     void aKeyBetweenTwoPresentOnesIsNotFound() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("apple"), b("1"));
-            writer.add(b("cherry"), b("3"));
+            writer.add(k("apple"), b("1"));
+            writer.add(k("cherry"), b("3"));
             writer.finish();
         }
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("banana"))).isInstanceOf(Lookup.NotInThisFile.class);
+            assertThat(latest(reader, b("banana"))).isInstanceOf(Lookup.NotInThisFile.class);
         }
     }
 
@@ -122,8 +136,8 @@ class SsTableReaderTest {
         writeNumberedKeys(500);
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("aaaaa"))).isInstanceOf(Lookup.NotInThisFile.class);
-            assertThat(reader.get(b("zzzzz"))).isInstanceOf(Lookup.NotInThisFile.class);
+            assertThat(latest(reader, b("aaaaa"))).isInstanceOf(Lookup.NotInThisFile.class);
+            assertThat(latest(reader, b("zzzzz"))).isInstanceOf(Lookup.NotInThisFile.class);
         }
     }
 
@@ -135,18 +149,18 @@ class SsTableReaderTest {
     @Test
     void aTombstoneReadsAsDeletedNotAsMissing() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("alive"), b("yes"));
-            writer.addTombstone(b("dead"));
-            writer.add(b("zebra"), b("z"));
+            writer.add(k("alive"), b("yes"));
+            writer.addTombstone(k("dead"));
+            writer.add(k("zebra"), b("z"));
             writer.finish();
         }
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("dead"))).isInstanceOf(Lookup.Deleted.class);
-            assertThat(reader.get(b("missing"))).isInstanceOf(Lookup.NotInThisFile.class);
+            assertThat(latest(reader, b("dead"))).isInstanceOf(Lookup.Deleted.class);
+            assertThat(latest(reader, b("missing"))).isInstanceOf(Lookup.NotInThisFile.class);
             // and the entry after the tombstone is still reachable, so skipping
             // a value-less entry did not lose the cursor
-            assertThat(reader.get(b("zebra"))).isInstanceOf(Lookup.Found.class);
+            assertThat(latest(reader, b("zebra"))).isInstanceOf(Lookup.Found.class);
         }
     }
 
@@ -158,7 +172,7 @@ class SsTableReaderTest {
         }
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("anything"))).isInstanceOf(Lookup.NotInThisFile.class);
+            assertThat(latest(reader, b("anything"))).isInstanceOf(Lookup.NotInThisFile.class);
             assertThat(reader.entryCount()).isZero();
             assertThat(reader.firstKey()).isNull();
             assertThat(reader.lastKey()).isNull();
@@ -172,16 +186,16 @@ class SsTableReaderTest {
         Arrays.fill(huge, (byte) 'x');
 
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("a-before"), b("small"));
-            writer.add(b("b-huge"), huge);
-            writer.add(b("c-after"), b("small"));
+            writer.add(k("a-before"), b("small"));
+            writer.add(k("b-huge"), huge);
+            writer.add(k("c-after"), b("small"));
             writer.finish();
         }
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("b-huge"))).isInstanceOfSatisfying(Lookup.Found.class,
+            assertThat(latest(reader, b("b-huge"))).isInstanceOfSatisfying(Lookup.Found.class,
                     found -> assertThat(found.value()).hasSize(50_000));
-            assertThat(reader.get(b("c-after"))).isInstanceOf(Lookup.Found.class);
+            assertThat(latest(reader, b("c-after"))).isInstanceOf(Lookup.Found.class);
         }
     }
 
@@ -205,7 +219,7 @@ class SsTableReaderTest {
 
         try (SsTableReader reader = SsTableReader.open(table())) {
             assertThatExceptionOfType(IOException.class)
-                    .isThrownBy(() -> reader.get(b("key00001")))
+                    .isThrownBy(() -> latest(reader, b("key00001")))
                     .withMessageContaining("checksum");
         }
     }
@@ -284,7 +298,7 @@ class SsTableReaderTest {
         try (SsTableReader reader = SsTableReader.open(table())) {
             int rejected = 0;
             for (int i = 0; i < 1_000; i++) {
-                assertThat(reader.get(b("missing" + i))).isEqualTo(Lookup.NOT_IN_THIS_FILE);
+                assertThat(latest(reader, b("missing" + i))).isEqualTo(Lookup.NOT_IN_THIS_FILE);
                 rejected++;
             }
 
@@ -302,7 +316,7 @@ class SsTableReaderTest {
 
         try (SsTableReader reader = SsTableReader.open(table())) {
             for (int i = 0; i < 5_000; i++) {
-                Lookup found = reader.get(b(String.format("key%05d", i)));
+                Lookup found = latest(reader, b(String.format("key%05d", i)));
                 assertThat(found).as("key " + i).isInstanceOf(Lookup.Found.class);
                 assertThat(s(((Lookup.Found) found).value())).isEqualTo("value-" + i);
             }
@@ -320,14 +334,14 @@ class SsTableReaderTest {
     void tombstonedKeysAreInTheFilterToo() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (int i = 0; i < 500; i++) {
-                writer.add(b(String.format("key%05d", i)), b("v" + i));
+                writer.add(k(String.format("key%05d", i)), b("v" + i));
             }
-            writer.addTombstone(b("zzz-deleted"));
+            writer.addTombstone(k("zzz-deleted"));
             writer.finish();
         }
 
         try (SsTableReader reader = SsTableReader.open(table())) {
-            assertThat(reader.get(b("zzz-deleted"))).isEqualTo(Lookup.DELETED);
+            assertThat(latest(reader, b("zzz-deleted"))).isEqualTo(Lookup.DELETED);
             assertThat(reader.filterRejections()).isZero();
         }
     }
@@ -385,7 +399,7 @@ class SsTableReaderTest {
     private void writeSparseKeys(int count) throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (int i = 0; i < count; i++) {
-                writer.add(b(String.format("key%06d", i * 10)), b("value-" + i));
+                writer.add(k(String.format("key%06d", i * 10)), b("value-" + i));
             }
             writer.finish();
         }
@@ -419,9 +433,8 @@ class SsTableReaderTest {
     }
 
     /**
-     * Catches: blockFor returns -1 when the target sorts below every block's first
-     * key. Unclamped that is an array index of -1, or a cursor that skips the whole
-     * first block. A scan with no lower bound hits this on every file.
+     * Catches: a target below every key in the file being treated as out of range,
+     * or the first block being skipped.
      */
     @Test
     void seekBelowEveryKeyLandsOnTheFirstEntry() throws IOException {
@@ -443,10 +456,9 @@ class SsTableReaderTest {
     }
 
     /**
-     * Catches: the subtle one. The target can fall after the LAST key of the block
-     * blockFor picks and before the FIRST key of the next block. The answer is then
-     * in a different block than the binary search pointed at, so the seek has to
-     * keep walking across the boundary instead of declaring the file exhausted.
+     * Catches: the subtle one. The target can fall after the LAST key of one block and
+     * before the FIRST key of the next. The answer is the first key of that next block,
+     * so a search that picks the earlier block finds nothing and gives up.
      *
      * The boundary is discovered at run time from blockReads(), so this test does
      * not quietly stop testing anything if the block size ever changes.
@@ -496,11 +508,11 @@ class SsTableReaderTest {
         writeSparseKeys(20_000);
         try (SsTableReader reader = SsTableReader.open(table())) {
             SsTableReader.Cursor cursor = reader.cursor(b("key199000"));
-            byte[] previous = null;
+            VersionedKey previous = null;
             int seen = 0;
             while (cursor.hasEntry()) {
                 if (previous != null) {
-                    assertThat(Arrays.compareUnsigned(previous, cursor.key())).isNegative();
+                    assertThat(previous).isLessThan(cursor.key());
                 }
                 previous = cursor.key();
                 seen++;
@@ -516,7 +528,7 @@ class SsTableReaderTest {
      * Catches: the whole point of the feature. A "seek" written as advance-from-the-
      * start passes every test above and is useless -- it reads half the file to
      * reach the middle. This pins the cost to the binary search plus the one block
-     * the target is in, plus at most one more when the target lands in a gap.
+     * the target is in.
      */
     @Test
     void seekReadsOneBlockNotTheWholeFile() throws IOException {
@@ -525,7 +537,63 @@ class SsTableReaderTest {
             assertThat(reader.blockReads()).isZero();
             SsTableReader.Cursor cursor = reader.cursor(b("key100000"));
             assertThat(s(cursor.key())).isEqualTo("key100000");
-            assertThat(reader.blockReads()).isLessThanOrEqualTo(2);
+            assertThat(reader.blockReads()).isEqualTo(1);
+        }
+    }
+
+    // ---- milestone 2.1: reading as of a version ----
+
+    /**
+     * Catches: the search picking the wrong block when one key's versions fill many of
+     * them. The version wanted is often the first entry of a block, exactly where an index
+     * of FIRST keys points one block too early. Also pins the cost: one read, always.
+     */
+    @Test
+    void everyVersionOfAKeySpreadOverManyBlocksIsFoundInOneRead() throws IOException {
+        int versions = 3_000;
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            writer.add(new VersionedKey(b("before"), 1), b("x"));
+            // Only even versions exist, so odd ones ask for something between two entries.
+            for (int version = versions; version >= 2; version -= 2) {
+                writer.add(new VersionedKey(b("hot"), version), b("v" + version));
+            }
+            writer.add(new VersionedKey(b("zafter"), 1), b("x"));
+            writer.finish();
+        }
+
+        try (SsTableReader reader = SsTableReader.open(table())) {
+            assertThat(reader.blockCount()).isGreaterThan(5);
+            assertThat(reader.maxVersion()).isEqualTo(versions);
+
+            for (int asOf = 2; asOf <= versions + 1; asOf++) {
+                long before = reader.blockReads();
+                Lookup found = reader.get(b("hot"), asOf);
+                int expected = Math.min(asOf - asOf % 2, versions);       // the even number at or below
+                assertThat(found).as("as of %d", asOf).isInstanceOf(Lookup.Found.class);
+                assertThat(s(((Lookup.Found) found).value())).as("as of %d", asOf).isEqualTo("v" + expected);
+                assertThat(reader.blockReads() - before).as("reads as of %d", asOf).isEqualTo(1);
+            }
+        }
+    }
+
+    /**
+     * Catches: "every version here is too new" reported as Deleted, or answered with the
+     * next key's value. The engine must hear "not here", so it goes on to an older file.
+     */
+    @Test
+    void aFileHoldingOnlyNewerVersionsSaysNotHere() throws IOException {
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            writer.addTombstone(new VersionedKey(b("alice"), 5));
+            writer.add(new VersionedKey(b("alice"), 3), b("70"));
+            writer.add(new VersionedKey(b("bob"), 4), b("80"));
+            writer.finish();
+        }
+
+        try (SsTableReader reader = SsTableReader.open(table())) {
+            assertThat(reader.get(b("alice"), 2)).isEqualTo(Lookup.NOT_IN_THIS_FILE);
+            assertThat(reader.get(b("alice"), 4)).isInstanceOf(Lookup.Found.class);
+            assertThat(reader.get(b("alice"), 5)).isEqualTo(Lookup.DELETED);
+            assertThat(reader.get(b("bob"), 3)).isEqualTo(Lookup.NOT_IN_THIS_FILE);   // off the end of the file
         }
     }
 }

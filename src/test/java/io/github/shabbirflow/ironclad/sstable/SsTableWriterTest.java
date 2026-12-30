@@ -1,6 +1,7 @@
 package io.github.shabbirflow.ironclad.sstable;
 
 import io.github.shabbirflow.ironclad.storage.Memtable;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -44,13 +45,61 @@ class SsTableWriterTest {
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
+    /** Version 1 of a key, for the tests that do not care about versions. */
+    private static VersionedKey k(String key) {
+        return new VersionedKey(b(key), 1);
+    }
+
     // ---------------------------------------------------------------- tests
+
+    /** Catches: versions of one key written oldest first, or not written at all. */
+    @Test
+    void everyVersionIsWrittenNewestFirst() throws IOException {
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            writer.addTombstone(new VersionedKey(b("alice"), 5));
+            writer.add(new VersionedKey(b("alice"), 3), b("70"));
+            writer.add(new VersionedKey(b("alice"), 2), b("100"));
+            writer.add(new VersionedKey(b("bob"), 4), b("80"));
+            writer.finish();
+        }
+
+        Parser parser = new Parser(Files.readAllBytes(table()));
+
+        assertThat(parser.allEntries().stream().map(e -> s(e.key) + "@" + e.version).toList())
+                .containsExactly("alice@5", "alice@3", "alice@2", "bob@4");
+        assertThat(parser.maxVersion()).isEqualTo(5);
+    }
+
+    /** Catches: versions accepted oldest first, which would make every later seek land wrongly. */
+    @Test
+    void anOlderVersionCannotComeBeforeANewerOne() throws IOException {
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            writer.add(new VersionedKey(b("alice"), 2), b("100"));
+
+            assertThatExceptionOfType(IllegalArgumentException.class)
+                    .isThrownBy(() -> writer.add(new VersionedKey(b("alice"), 3), b("70")));
+        }
+    }
+
+    /** Catches: the bloom filter growing with every version of a key, when it only answers about keys. */
+    @Test
+    void theFilterCountsKeysNotVersions() throws IOException {
+        try (SsTableWriter writer = SsTableWriter.create(table())) {
+            for (int version = 5_000; version >= 1; version--) {
+                writer.add(new VersionedKey(b("hot"), version), b("v"));
+            }
+            writer.finish();
+        }
+        int filterForOneKey = Footer.of(Files.readAllBytes(table())).filterLength;
+
+        assertThat(filterForOneKey).isLessThan(100);          // 5,000 separate keys would need ~6,000 bytes
+    }
 
     /** Catches: a file that is not identifiable, or silently a different format. */
     @Test
     void theFileEndsWithTheMagicAndTheFormatVersion() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("a"), b("1"));
+            writer.add(k("a"), b("1"));
             writer.finish();
         }
 
@@ -58,7 +107,7 @@ class SsTableWriterTest {
         Footer footer = Footer.of(bytes);
 
         assertThat(footer.magic).isEqualTo("IRONCLAD");
-        assertThat(footer.version).isEqualTo(2);
+        assertThat(footer.version).isEqualTo(3);
         assertThat(footer.entryCount).isEqualTo(1);
     }
 
@@ -66,7 +115,7 @@ class SsTableWriterTest {
     @Test
     void oneEntryRoundTripsThroughTheRawBytes() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("user:42"), b("shabbir"));
+            writer.add(k("user:42"), b("shabbir"));
             writer.finish();
         }
 
@@ -88,7 +137,7 @@ class SsTableWriterTest {
 
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (String key : keys) {
-                writer.add(b(key), b("value-of-" + key));
+                writer.add(k(key), b("value-of-" + key));
             }
             SsTableInfo info = writer.finish();
             assertThat(info.entryCount()).isEqualTo(2_000);
@@ -111,7 +160,7 @@ class SsTableWriterTest {
     void blocksAreSealedAtAboutTheTargetSize() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (int i = 0; i < 2_000; i++) {
-                writer.add(b(String.format("key%05d", i)), b("v".repeat(50)));
+                writer.add(k(String.format("key%05d", i)), b("v".repeat(50)));
             }
             writer.finish();
         }
@@ -135,9 +184,9 @@ class SsTableWriterTest {
         Arrays.fill(huge, (byte) 'x');
 
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("a-before"), b("small"));
-            writer.add(b("b-huge"), huge);
-            writer.add(b("c-after"), b("small"));
+            writer.add(k("a-before"), b("small"));
+            writer.add(k("b-huge"), huge);
+            writer.add(k("c-after"), b("small"));
             writer.finish();
         }
 
@@ -157,8 +206,8 @@ class SsTableWriterTest {
     @Test
     void aTombstoneHasNoValueSection() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("alive"), b("yes"));
-            writer.addTombstone(b("dead"));
+            writer.add(k("alive"), b("yes"));
+            writer.addTombstone(k("dead"));
             writer.finish();
         }
 
@@ -171,14 +220,14 @@ class SsTableWriterTest {
 
     /**
      * Catches: an index that does not describe the file. Offsets must be
-     * contiguous and first keys must match the blocks they point at, or a lookup
+     * contiguous and last keys must match the blocks they point at, or a lookup
      * reads the wrong bytes.
      */
     @Test
     void theIndexNamesEveryBlockInOrderWithContiguousOffsets() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (int i = 0; i < 1_000; i++) {
-                writer.add(b(String.format("key%05d", i)), b("value-" + i));
+                writer.add(k(String.format("key%05d", i)), b("value-" + i));
             }
             writer.finish();
         }
@@ -193,11 +242,12 @@ class SsTableWriterTest {
         for (int i = 0; i < index.size(); i++) {
             assertThat(index.get(i).offset).isEqualTo(expectedOffset);
             assertThat(index.get(i).length).isEqualTo(blocks.get(i).length);
-            assertThat(s(index.get(i).firstKey)).isEqualTo(s(blocks.get(i).entries.get(0).key));
+            List<Entry> entries = blocks.get(i).entries;
+            assertThat(s(index.get(i).lastKey)).isEqualTo(s(entries.get(entries.size() - 1).key));
             expectedOffset += index.get(i).length;
 
             if (i > 0) {
-                assertThat(Arrays.compareUnsigned(index.get(i - 1).firstKey, index.get(i).firstKey))
+                assertThat(Arrays.compareUnsigned(index.get(i - 1).lastKey, index.get(i).lastKey))
                         .isNegative();
             }
         }
@@ -207,10 +257,10 @@ class SsTableWriterTest {
     @Test
     void keysMustArriveInAscendingOrder() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("b"), b("1"));
+            writer.add(k("b"), b("1"));
 
             assertThatExceptionOfType(IllegalArgumentException.class)
-                    .isThrownBy(() -> writer.add(b("a"), b("2")))
+                    .isThrownBy(() -> writer.add(k("a"), b("2")))
                     .withMessageContaining("ascending");
         }
     }
@@ -219,10 +269,10 @@ class SsTableWriterTest {
     @Test
     void theSameKeyCannotBeAddedTwice() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("k"), b("1"));
+            writer.add(k("k"), b("1"));
 
             assertThatExceptionOfType(IllegalArgumentException.class)
-                    .isThrownBy(() -> writer.add(b("k"), b("2")));
+                    .isThrownBy(() -> writer.add(k("k"), b("2")));
         }
     }
 
@@ -249,7 +299,7 @@ class SsTableWriterTest {
     void flushingAMemtableWritesEveryPairInOrder() throws IOException {
         Memtable memtable = new Memtable();
         for (String key : List.of("pear", "apple", "fig", "cherry", "date")) {
-            memtable.put(b(key), b(key.toUpperCase()));
+            memtable.put(new VersionedKey(b(key), 1), b(key.toUpperCase()));
         }
 
         SsTableInfo info = SsTableWriter.flush(memtable, table());
@@ -272,8 +322,8 @@ class SsTableWriterTest {
     @Test
     void flushingAMemtableKeepsItsTombstones() throws IOException {
         Memtable memtable = new Memtable();
-        memtable.put(b("alive"), b("yes"));
-        memtable.delete(b("dead"));
+        memtable.put(new VersionedKey(b("alive"), 1), b("yes"));
+        memtable.delete(new VersionedKey(b("dead"), 2));
 
         SsTableInfo info = SsTableWriter.flush(memtable, table());
 
@@ -295,7 +345,7 @@ class SsTableWriterTest {
     void theFilterSitsBetweenTheDataAndTheIndex() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
             for (int i = 0; i < 500; i++) {
-                writer.add(b(String.format("key%04d", i)), b("v" + i));
+                writer.add(k(String.format("key%04d", i)), b("v" + i));
             }
             writer.finish();
         }
@@ -306,15 +356,15 @@ class SsTableWriterTest {
 
         assertThat(footer.filterOffset).isEqualTo(lastDataBlock.offset + lastDataBlock.length);
         assertThat(footer.filterOffset + footer.filterLength).isEqualTo(footer.indexOffset);
-        assertThat(footer.version).isEqualTo(2);
+        assertThat(footer.version).isEqualTo(3);
     }
 
     /** Catches: a block checksum that is absent or does not cover the entries. */
     @Test
     void aFlippedByteInsideABlockBreaksThatBlocksChecksum() throws IOException {
         try (SsTableWriter writer = SsTableWriter.create(table())) {
-            writer.add(b("a"), b("one"));
-            writer.add(b("b"), b("two"));
+            writer.add(k("a"), b("one"));
+            writer.add(k("b"), b("two"));
             writer.finish();
         }
 
@@ -328,9 +378,9 @@ class SsTableWriterTest {
 
     // ------------------------------------------------- the independent parser
 
-    private record Entry(byte kind, byte[] key, byte[] value) {}
+    private record Entry(byte kind, byte[] key, long version, byte[] value) {}
 
-    private record IndexRow(byte[] firstKey, long offset, int length) {}
+    private record IndexRow(byte[] lastKey, long version, long offset, int length) {}
 
     private record Block(long offset, int length, List<Entry> entries) {}
 
@@ -376,14 +426,19 @@ class SsTableWriterTest {
             ByteBuffer buffer = ByteBuffer.wrap(file, (int) footer.indexOffset, footer.indexLength);
             verifyChecksum(buffer, (int) footer.indexOffset, footer.indexLength, "index");
 
+            buffer.getLong();                        // maxVersion comes before the rows
             List<IndexRow> rows = new ArrayList<>();
             int end = (int) footer.indexOffset + footer.indexLength - SsTableFormat.CHECKSUM_BYTES;
             while (buffer.position() < end) {
                 byte[] key = new byte[varint(buffer)];
                 buffer.get(key);
-                rows.add(new IndexRow(key, buffer.getLong(), buffer.getInt()));
+                rows.add(new IndexRow(key, buffer.getLong(), buffer.getLong(), buffer.getInt()));
             }
             return rows;
+        }
+
+        long maxVersion() {
+            return ByteBuffer.wrap(file).getLong((int) footer.indexOffset);
         }
 
         List<Block> blocks() {
@@ -398,12 +453,13 @@ class SsTableWriterTest {
                     byte kind = buffer.get();
                     byte[] key = new byte[varint(buffer)];
                     buffer.get(key);
+                    long version = buffer.getLong();
                     byte[] value = null;
                     if (kind == SsTableFormat.KIND_VALUE) {
                         value = new byte[varint(buffer)];
                         buffer.get(value);
                     }
-                    entries.add(new Entry(kind, key, value));
+                    entries.add(new Entry(kind, key, version, value));
                 }
                 blocks.add(new Block(row.offset, row.length, entries));
             }

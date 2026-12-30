@@ -1,10 +1,12 @@
 package io.github.shabbirflow.ironclad.wal;
 
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Random;
+import java.util.zip.CRC32C;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -25,17 +27,48 @@ class WalCodecTest {
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
+    private static VersionedKey k(String key) {
+        return new VersionedKey(b(key), 7);
+    }
+
+    /** Catches: a version lost or cut short on its way through the log, so a replay renumbers history. */
+    @Test
+    void theVersionSurvivesTheRoundTrip() {
+        for (long version : new long[] {0, 1, 300, 1L << 40, VersionedKey.LATEST}) {
+            VersionedKey key = new VersionedKey(b("user:42"), version);
+
+            DecodeResult put = WalCodec.decode(WalCodec.encode(new WalRecord.Put(key, b("v"))));
+            DecodeResult delete = WalCodec.decode(WalCodec.encode(new WalRecord.Delete(key)));
+
+            assertThat(((DecodeResult.Ok) put).record().key()).isEqualTo(key);
+            assertThat(((DecodeResult.Ok) delete).record().key()).isEqualTo(key);
+        }
+    }
+
+    /** Catches: a version that cannot be real throwing out of recovery instead of ending it cleanly. */
+    @Test
+    void aNegativeVersionIsReportedAsCorrupt() {
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("key"), b("value")));
+        int versionAt = WalCodec.HEADER_BYTES + 1 + 1 + 3;          // after kind, key length and "key"
+        encoded.put(versionAt, (byte) 0x80);                        // the top bit is the sign
+        CRC32C crc = new CRC32C();
+        crc.update(encoded.array(), 4, encoded.limit() - 4);        // a valid checksum over a bad version
+        encoded.putInt(0, (int) crc.getValue());
+
+        assertThat(WalCodec.decode(encoded)).isInstanceOf(DecodeResult.Corrupt.class);
+    }
+
     /** Catches: the simplest possible break, a record that cannot be read back. */
     @Test
     void putRoundTrips() {
-        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(b("user:42"), b("shabbir")));
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("user:42"), b("shabbir")));
 
         DecodeResult result = WalCodec.decode(encoded);
 
         assertThat(result).isInstanceOfSatisfying(DecodeResult.Ok.class, ok -> {
             assertThat(ok.bytesConsumed()).isEqualTo(encoded.limit());
             assertThat(ok.record()).isInstanceOfSatisfying(WalRecord.Put.class, put -> {
-                assertThat(s(put.key())).isEqualTo("user:42");
+                assertThat(s(put.key().userKey())).isEqualTo("user:42");
                 assertThat(s(put.value())).isEqualTo("shabbir");
             });
         });
@@ -44,21 +77,21 @@ class WalCodecTest {
     /** Catches: a delete decoded as a put with an empty value, which would resurrect keys. */
     @Test
     void deleteRoundTripsAsADelete() {
-        DecodeResult result = WalCodec.decode(WalCodec.encode(new WalRecord.Delete(b("user:42"))));
+        DecodeResult result = WalCodec.decode(WalCodec.encode(new WalRecord.Delete(k("user:42"))));
 
         assertThat(result).isInstanceOfSatisfying(DecodeResult.Ok.class,
                 ok -> assertThat(ok.record()).isInstanceOfSatisfying(WalRecord.Delete.class,
-                        delete -> assertThat(s(delete.key())).isEqualTo("user:42")));
+                        delete -> assertThat(s(delete.key().userKey())).isEqualTo("user:42")));
     }
 
     /** Catches: zero-length arrays handled as absent rather than empty. */
     @Test
     void emptyKeyAndEmptyValueSurvive() {
-        DecodeResult result = WalCodec.decode(WalCodec.encode(new WalRecord.Put(new byte[0], new byte[0])));
+        DecodeResult result = WalCodec.decode(WalCodec.encode(new WalRecord.Put(k(""), new byte[0])));
 
         assertThat(result).isInstanceOfSatisfying(DecodeResult.Ok.class,
                 ok -> assertThat(ok.record()).isInstanceOfSatisfying(WalRecord.Put.class, put -> {
-                    assertThat(put.key()).isEmpty();
+                    assertThat(put.key().userKey()).isEmpty();
                     assertThat(put.value()).isEmpty();
                 }));
     }
@@ -73,7 +106,7 @@ class WalCodecTest {
             byte[] value = new byte[size];
             new Random(size).nextBytes(value);
 
-            DecodeResult result = WalCodec.decode(WalCodec.encode(new WalRecord.Put(b("k"), value)));
+            DecodeResult result = WalCodec.decode(WalCodec.encode(new WalRecord.Put(k("k"), value)));
 
             assertThat(result).isInstanceOfSatisfying(DecodeResult.Ok.class,
                     ok -> assertThat(((WalRecord.Put) ok.record()).value()).isEqualTo(value));
@@ -83,7 +116,7 @@ class WalCodecTest {
     /** Catches: the checksum not actually covering the payload. One flipped bit must be seen. */
     @Test
     void aFlippedBitInThePayloadIsDetected() {
-        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(b("key"), b("value")));
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("key"), b("value")));
         encoded.put(encoded.limit() - 1, (byte) (encoded.get(encoded.limit() - 1) ^ 0x01));
 
         assertThat(WalCodec.decode(encoded))
@@ -97,7 +130,7 @@ class WalCodecTest {
      */
     @Test
     void aFlippedBitInTheLengthFieldIsDetected() {
-        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(b("key"), b("value")));
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("key"), b("value")));
         encoded.putInt(4, encoded.getInt(4) - 1);           // claim one byte fewer
 
         assertThat(WalCodec.decode(encoded))
@@ -108,7 +141,7 @@ class WalCodecTest {
     /** Catches: a garbage length sending us off to allocate gigabytes. */
     @Test
     void anImpossibleLengthIsRejectedBeforeAnythingIsAllocated() {
-        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(b("key"), b("value")));
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("key"), b("value")));
         encoded.putInt(4, Integer.MAX_VALUE);
 
         assertThat(WalCodec.decode(encoded))
@@ -122,7 +155,7 @@ class WalCodecTest {
      */
     @Test
     void aRecordCutShortIsIncompleteNotCorrupt() {
-        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(b("key"), b("value")));
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("key"), b("value")));
 
         for (int kept = 0; kept < encoded.limit(); kept++) {
             ByteBuffer truncated = encoded.slice(0, kept);
@@ -136,7 +169,7 @@ class WalCodecTest {
     /** Catches: decode moving the position, which would desynchronise the reader. */
     @Test
     void decodeLeavesThePositionWhereItFoundIt() {
-        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(b("key"), b("value")));
+        ByteBuffer encoded = WalCodec.encode(new WalRecord.Put(k("key"), b("value")));
 
         WalCodec.decode(encoded);
 
@@ -149,9 +182,9 @@ class WalCodecTest {
      */
     @Test
     void recordsCanBeReadBackToBackFromOneBuffer() {
-        ByteBuffer first = WalCodec.encode(new WalRecord.Put(b("a"), b("1")));
-        ByteBuffer second = WalCodec.encode(new WalRecord.Delete(b("b")));
-        ByteBuffer third = WalCodec.encode(new WalRecord.Put(b("c"), b("3")));
+        ByteBuffer first = WalCodec.encode(new WalRecord.Put(k("a"), b("1")));
+        ByteBuffer second = WalCodec.encode(new WalRecord.Delete(k("b")));
+        ByteBuffer third = WalCodec.encode(new WalRecord.Put(k("c"), b("3")));
 
         ByteBuffer log = ByteBuffer.allocate(first.limit() + second.limit() + third.limit());
         log.put(first).put(second).put(third).flip();
@@ -161,7 +194,7 @@ class WalCodecTest {
             DecodeResult result = WalCodec.decode(log);
             assertThat(result).isInstanceOf(DecodeResult.Ok.class);
             DecodeResult.Ok ok = (DecodeResult.Ok) result;
-            replayed.append(s(ok.record().key()));
+            replayed.append(s(ok.record().key().userKey()));
             log.position(log.position() + ok.bytesConsumed());
         }
 

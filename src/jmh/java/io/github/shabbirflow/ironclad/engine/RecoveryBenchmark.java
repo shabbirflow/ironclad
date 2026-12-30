@@ -1,5 +1,6 @@
 package io.github.shabbirflow.ironclad.engine;
 
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import io.github.shabbirflow.ironclad.wal.WalCodec;
 import io.github.shabbirflow.ironclad.wal.WalRecord;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -39,7 +40,7 @@ import java.util.concurrent.TimeUnit;
 @Measurement(iterations = 1)
 public class RecoveryBenchmark {
 
-    /** 18,000 is a full log: the memtable flushes about there, and a flush deletes the log. */
+    /** 18,000 is about a full log: the memtable flushes near there, and a flush deletes the log. */
     @Param({"0", "1000", "18000", "180000"})
     private int records;
 
@@ -53,8 +54,9 @@ public class RecoveryBenchmark {
         byte[] value = new byte[100];
         // Written directly rather than through put, which would fsync every record.
         try (OutputStream log = new BufferedOutputStream(Files.newOutputStream(directory.resolve("wal.log")))) {
+            long version = 0;
             for (byte[] key : keys) {
-                ByteBuffer record = WalCodec.encode(new WalRecord.Put(key, value));
+                ByteBuffer record = WalCodec.encode(new WalRecord.Put(new VersionedKey(key, ++version), value));
                 byte[] bytes = new byte[record.remaining()];
                 record.get(bytes);
                 log.write(bytes);

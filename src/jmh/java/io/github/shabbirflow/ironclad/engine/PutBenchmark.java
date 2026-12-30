@@ -1,6 +1,7 @@
 package io.github.shabbirflow.ironclad.engine;
 
 import io.github.shabbirflow.ironclad.storage.Memtable;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import io.github.shabbirflow.ironclad.wal.WalCodec;
 import io.github.shabbirflow.ironclad.wal.WalRecord;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -86,7 +87,7 @@ public class PutBenchmark {
     @State(Scope.Benchmark)
     public static class BareFile {
         private final ByteBuffer record = WalCodec.encode(
-                new WalRecord.Put(randomKeys(1)[0], new byte[VALUE_BYTES]));
+                new WalRecord.Put(new VersionedKey(randomKeys(1)[0], 1), new byte[VALUE_BYTES]));
         private Path file;
         private FileChannel channel;
 
@@ -130,7 +131,7 @@ public class PutBenchmark {
     public Memtable memtableInsertOnly(MemtableInput state) {
         Memtable memtable = new Memtable(new Random(1));
         for (byte[] key : state.keys) {
-            memtable.put(key, state.value);
+            memtable.put(new VersionedKey(key, 1), state.value);
         }
         return memtable;                    // returned so the JIT cannot delete the work as unused
     }

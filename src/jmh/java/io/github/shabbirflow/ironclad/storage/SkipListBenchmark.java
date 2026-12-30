@@ -42,7 +42,7 @@ public class SkipListBenchmark {
     private byte[][] keys;
     private byte[][] absentKeys;
     private byte[] value;
-    private SkipList<byte[]> ours;
+    private SkipList<byte[], byte[]> ours;
     private ConcurrentSkipListMap<byte[], byte[]> jdk;
     private int probe;
 
@@ -60,7 +60,7 @@ public class SkipListBenchmark {
         value = new byte[100];
         random.nextBytes(value);
 
-        ours = new SkipList<>(new Random(1L));
+        ours = new SkipList<>(Arrays::compareUnsigned, new Random(1L));
         jdk = new ConcurrentSkipListMap<>(Arrays::compareUnsigned);
         for (byte[] key : keys) {
             ours.put(key, value);
@@ -75,7 +75,7 @@ public class SkipListBenchmark {
     @Benchmark
     @OperationsPerInvocation(KEYS)
     public void insertOurs(Blackhole hole) {
-        SkipList<byte[]> list = new SkipList<>(new Random(1L));
+        SkipList<byte[], byte[]> list = new SkipList<>(Arrays::compareUnsigned, new Random(1L));
         for (byte[] key : keys) {
             list.put(key, value);
         }
@@ -119,7 +119,7 @@ public class SkipListBenchmark {
     @Benchmark
     @OperationsPerInvocation(KEYS)
     public void scanOurs(Blackhole hole) {
-        for (SkipList.Entry<byte[]> entry : ours) {
+        for (SkipList.Entry<byte[], byte[]> entry : ours) {
             hole.consume(entry.key());
         }
     }

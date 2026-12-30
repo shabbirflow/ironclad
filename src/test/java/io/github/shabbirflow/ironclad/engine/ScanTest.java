@@ -1,5 +1,6 @@
 package io.github.shabbirflow.ironclad.engine;
 
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -18,8 +19,8 @@ import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 /**
  * IN ONE LINE: proves a range scan returns exactly the live keys in [from, to),
- * newest version, across the memtable and every file -- and fails fast if the
- * engine changes underneath it.
+ * across the memtable and every file, as they were at one version -- whatever is
+ * written while it runs.
  */
 class ScanTest {
 
@@ -102,9 +103,8 @@ class ScanTest {
     // ---- newest wins, deletes stay deleted ----
 
     /**
-     * Catches: the sources handed to the merge in the wrong order -- the memtable
-     * last, or the files oldest first. Either one makes an overwritten key read
-     * stale, with no crash anywhere.
+     * Catches: a source left out of the merge, or an older version handed out for a key
+     * that has a newer one somewhere else.
      */
     @Test
     void theNewestVersionWinsAcrossTheMemtableAndEveryFile() throws IOException {
@@ -191,40 +191,74 @@ class ScanTest {
         }
     }
 
-    // ---- fail fast ----
+    // ---- frozen while others write ----
 
-    /** Catches: a write during a scan being silently absorbed instead of reported. */
+    /**
+     * Catches: the bank bug this milestone exists for. 30 moves from Alice to Bob while a
+     * scan is adding up balances. It must see both accounts as they were when it began,
+     * never one from before the transfer and one from after.
+     *
+     * Amy and Ann are there because a scan reads two entries ahead. With Bob right behind
+     * Alice his old balance would already be in hand, and the test would prove nothing.
+     */
     @Test
-    void aPutOrDeleteDuringAScanMakesItsNextAdvanceFail() throws IOException {
+    void aScanSeesOneMomentWhileATransferHappensUnderIt() throws IOException {
         try (Engine engine = openManual()) {
-            putAll(engine, "a", "b", "c");
+            engine.put(b("alice"), b("100"));
+            engine.put(b("amy"), b("0"));
+            engine.put(b("ann"), b("0"));
+            engine.put(b("bob"), b("50"));
 
-            Scan afterPut = engine.scan(null, null);
-            engine.put(b("z"), b("Z"));
-            assertThatExceptionOfType(ConcurrentModificationException.class).isThrownBy(afterPut::advance);
+            Scan scan = engine.scan(null, null);
+            int total = Integer.parseInt(s(scan.value()));       // alice, read before the transfer
+            engine.put(b("alice"), b("70"));
+            engine.put(b("bob"), b("80"));
+            for (scan.advance(); scan.hasEntry(); scan.advance()) {
+                total += Integer.parseInt(s(scan.value()));      // ends with bob, read after it
+            }
 
-            Scan afterDelete = engine.scan(null, null);
-            engine.delete(b("a"));
-            assertThatExceptionOfType(ConcurrentModificationException.class).isThrownBy(afterDelete::advance);
+            assertThat(total).isEqualTo(150);                    // 180 would be money from nowhere
+            assertThat(scan(engine, null, null)).containsExactly("alice=70", "amy=0", "ann=0", "bob=80");
+        }
+    }
+
+    /** Catches: a new key, a delete, or a flush made during a scan leaking into what it returns. */
+    @Test
+    void putsDeletesAndAFlushDuringAScanChangeNothingItReturns() throws IOException {
+        try (Engine engine = openManual()) {
+            putAll(engine, "a", "b", "d", "f", "h");
+
+            Scan scan = engine.scan(null, null);
+            engine.put(b("e"), b("NEW"));                        // lands well ahead of the scan
+            engine.delete(b("d"));                               // was alive when the scan began
+            engine.put(b("f"), b("CHANGED"));
+            engine.flush();                                      // swaps in a new memtable
+            engine.put(b("h"), b("CHANGED"));
+
+            assertThat(drain(scan)).containsExactly("a=A", "b=B", "d=D", "f=F", "h=H");
+            assertThat(scan(engine, null, null)).containsExactly("a=A", "b=B", "e=NEW", "f=CHANGED", "h=CHANGED");
+        }
+    }
+
+    /** Catches: "as of LATEST" taken literally, which would let in writes made after the scan began. */
+    @Test
+    void aScanAsOfLatestIsStillFrozen() throws IOException {
+        try (Engine engine = openManual()) {
+            putAll(engine, "a", "b", "c", "e");
+            Scan scan = engine.scan(null, null, VersionedKey.LATEST);
+            engine.put(b("d"), b("NEW"));                        // ahead of what the scan already holds
+
+            assertThat(drain(scan)).containsExactly("a=A", "b=B", "c=C", "e=E");
         }
     }
 
     /**
-     * Catches: the counter living on the memtable, or being bumped only by put and
-     * delete. A flush swaps in a brand-new memtable and a compaction closes the
-     * files the scan is reading, and neither touches the old memtable at all.
+     * Catches: a scan carrying on after its files were closed and deleted. This is the one
+     * thing that still ends a scan, and starting again at the same version repeats it.
      */
     @Test
-    void aFlushOrCompactionDuringAScanMakesItsNextAdvanceFail() throws IOException {
+    void aCompactionDuringAScanMakesItsNextAdvanceFail() throws IOException {
         try (Engine engine = openManual()) {
-            putAll(engine, "a", "b");
-            engine.flush();
-            putAll(engine, "c");
-
-            Scan duringFlush = engine.scan(null, null);
-            engine.flush();
-            assertThatExceptionOfType(ConcurrentModificationException.class).isThrownBy(duringFlush::advance);
-
             // Four similarly sized files, which the policy will merge.
             for (int file = 0; file < 4; file++) {
                 for (int i = 0; i < 50; i++) {
@@ -232,21 +266,25 @@ class ScanTest {
                 }
                 engine.flush();
             }
-            Scan duringCompaction = engine.scan(null, null);
+            long version = engine.lastVersion();
+            Scan duringCompaction = engine.scan(null, null, version);
+            List<String> before = scan(engine, null, null);
+            engine.put(b("later"), b("x"));
             assertThat(engine.compact()).isPresent();
+
             assertThatExceptionOfType(ConcurrentModificationException.class).isThrownBy(duringCompaction::advance);
+            assertThat(drain(engine.scan(null, null, version))).isEqualTo(before).hasSize(200);
         }
     }
 
-    /** Catches: the counter being bumped by a flush or compaction that changed nothing. */
+    /** Catches: the counter being bumped by a compaction that merged nothing. */
     @Test
-    void aFlushOrCompactionThatDoesNothingLeavesAnOpenScanWorking() throws IOException {
+    void aCompactionThatDoesNothingLeavesAnOpenScanWorking() throws IOException {
         try (Engine engine = openManual()) {
             putAll(engine, "a", "b");
             engine.flush();
 
             Scan scan = engine.scan(null, null);
-            assertThat(engine.flush()).isEmpty();                // memtable empty: nothing written
             assertThat(engine.compact()).isEmpty();              // one file: nothing to merge
 
             assertThat(drain(scan)).containsExactly("a=A", "b=B");

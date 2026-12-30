@@ -3,6 +3,7 @@ package io.github.shabbirflow.ironclad.wal;
 import io.github.shabbirflow.ironclad.storage.Memtable;
 import io.github.shabbirflow.ironclad.storage.SkipList;
 import io.github.shabbirflow.ironclad.storage.StoredValue;
+import io.github.shabbirflow.ironclad.storage.VersionedKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -44,22 +45,29 @@ class WalFileTest {
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
+    private long lastVersion;
+
+    /** Stamps a key with the next version, the way the engine does. */
+    private VersionedKey k(String key) {
+        return new VersionedKey(b(key), ++lastVersion);
+    }
+
     /** Renders the memtable, tombstones included, so a delete is visible in the output. */
     private static List<String> contentsOf(Memtable memtable) {
         List<String> entries = new ArrayList<>();
-        for (SkipList.Entry<StoredValue> entry : memtable) {
+        for (SkipList.Entry<VersionedKey, StoredValue> entry : memtable) {
             String value = switch (entry.value()) {
                 case StoredValue.Value present -> s(present.bytes());
                 case StoredValue.Tombstone ignored -> "<deleted>";
             };
-            entries.add(s(entry.key()) + "=" + value);
+            entries.add(s(entry.key().userKey()) + "=" + value);
         }
         return entries;
     }
 
     /** The value held for a key, or null when the memtable holds a tombstone or nothing. */
     private static String valueOf(Memtable memtable, String key) {
-        StoredValue stored = memtable.get(b(key));
+        StoredValue stored = memtable.get(b(key), VersionedKey.LATEST);
         return stored instanceof StoredValue.Value value ? s(value.bytes()) : null;
     }
 
@@ -67,9 +75,9 @@ class WalFileTest {
     @Test
     void recordsSurviveAWriterCloseAndReplay() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("b"), b("2")));
-            writer.append(new WalRecord.Put(b("a"), b("1")));
-            writer.append(new WalRecord.Put(b("c"), b("3")));
+            writer.append(new WalRecord.Put(k("b"), b("2")));
+            writer.append(new WalRecord.Put(k("a"), b("1")));
+            writer.append(new WalRecord.Put(k("c"), b("3")));
         }
 
         Memtable memtable = new Memtable();
@@ -85,9 +93,9 @@ class WalFileTest {
     @Test
     void deletesAreReplayedAsDeletes() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("a"), b("1")));
-            writer.append(new WalRecord.Put(b("b"), b("2")));
-            writer.append(new WalRecord.Delete(b("a")));
+            writer.append(new WalRecord.Put(k("a"), b("1")));
+            writer.append(new WalRecord.Put(k("b"), b("2")));
+            writer.append(new WalRecord.Delete(k("a")));
         }
 
         Memtable memtable = new Memtable();
@@ -95,7 +103,7 @@ class WalFileTest {
 
         // A tombstone, emphatically not an absence: replaying a delete as a removal
         // would let an older SSTable answer for this key and resurrect it.
-        assertThat(memtable.get(b("a"))).isEqualTo(StoredValue.TOMBSTONE);
+        assertThat(memtable.get(b("a"), VersionedKey.LATEST)).isEqualTo(StoredValue.TOMBSTONE);
         assertThat(valueOf(memtable, "b")).isEqualTo("2");
     }
 
@@ -103,9 +111,9 @@ class WalFileTest {
     @Test
     void laterWritesOfAKeyWin() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("k"), b("first")));
-            writer.append(new WalRecord.Put(b("k"), b("second")));
-            writer.append(new WalRecord.Put(b("k"), b("third")));
+            writer.append(new WalRecord.Put(k("k"), b("first")));
+            writer.append(new WalRecord.Put(k("k"), b("second")));
+            writer.append(new WalRecord.Put(k("k"), b("third")));
         }
 
         Memtable memtable = new Memtable();
@@ -132,13 +140,13 @@ class WalFileTest {
     @Test
     void aHalfWrittenRecordAtTheEndIsDroppedAndTruncated() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("a"), b("1")));
-            writer.append(new WalRecord.Put(b("b"), b("2")));
+            writer.append(new WalRecord.Put(k("a"), b("1")));
+            writer.append(new WalRecord.Put(k("b"), b("2")));
         }
         long goodBytes = Files.size(log());
 
         // The power dies five bytes into the third record.
-        ByteBuffer third = WalCodec.encode(new WalRecord.Put(b("c"), b("3")));
+        ByteBuffer third = WalCodec.encode(new WalRecord.Put(k("c"), b("3")));
         appendRaw(third.slice(0, 5));
 
         Memtable memtable = new Memtable();
@@ -158,11 +166,11 @@ class WalFileTest {
     @Test
     void recordsAfterACorruptOneAreDiscardedEvenThoughTheyDecode() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("a"), b("1")));
-            writer.append(new WalRecord.Put(b("b"), b("2")));
-            writer.append(new WalRecord.Put(b("c"), b("3")));
+            writer.append(new WalRecord.Put(k("a"), b("1")));
+            writer.append(new WalRecord.Put(k("b"), b("2")));
+            writer.append(new WalRecord.Put(k("c"), b("3")));
         }
-        long firstRecordBytes = WalCodec.encode(new WalRecord.Put(b("a"), b("1"))).remaining();
+        long firstRecordBytes = WalCodec.encode(new WalRecord.Put(k("a"), b("1"))).remaining();
 
         flipByte(firstRecordBytes + WalCodec.HEADER_BYTES + 1);   // inside record two
 
@@ -185,7 +193,7 @@ class WalFileTest {
     void recordsSpanningChunkBoundariesAreStillRead() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
             for (int i = 0; i < 200; i++) {
-                writer.append(new WalRecord.Put(b("key" + i), b("value-" + i)));
+                writer.append(new WalRecord.Put(k("key" + i), b("value-" + i)));
             }
         }
 
@@ -205,9 +213,9 @@ class WalFileTest {
         java.util.Arrays.fill(big, (byte) 'x');
 
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("small"), b("1")));
-            writer.append(new WalRecord.Put(b("big"), big));
-            writer.append(new WalRecord.Put(b("after"), b("2")));
+            writer.append(new WalRecord.Put(k("small"), b("1")));
+            writer.append(new WalRecord.Put(k("big"), big));
+            writer.append(new WalRecord.Put(k("after"), b("2")));
         }
 
         Memtable memtable = new Memtable();
@@ -222,9 +230,9 @@ class WalFileTest {
     @Test
     void replayIsRepeatable() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("a"), b("1")));
-            writer.append(new WalRecord.Delete(b("a")));
-            writer.append(new WalRecord.Put(b("b"), b("2")));
+            writer.append(new WalRecord.Put(k("a"), b("1")));
+            writer.append(new WalRecord.Delete(k("a")));
+            writer.append(new WalRecord.Put(k("b"), b("2")));
         }
 
         RecoveryResult first = WalReader.replay(log(), new Memtable());
@@ -237,14 +245,14 @@ class WalFileTest {
     @Test
     void appendingAfterRecoveryContinuesTheLog() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("a"), b("1")));
+            writer.append(new WalRecord.Put(k("a"), b("1")));
         }
-        appendRaw(WalCodec.encode(new WalRecord.Put(b("torn"), b("x"))).slice(0, 6));
+        appendRaw(WalCodec.encode(new WalRecord.Put(k("torn"), b("x"))).slice(0, 6));
 
         WalReader.replay(log(), new Memtable());        // drops the torn tail
 
         try (WalWriter writer = WalWriter.open(log())) {
-            writer.append(new WalRecord.Put(b("b"), b("2")));
+            writer.append(new WalRecord.Put(k("b"), b("2")));
         }
 
         Memtable memtable = new Memtable();
@@ -264,16 +272,16 @@ class WalFileTest {
         FileChannel channel = FileChannel.open(log(),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
         WalWriter writer = new WalWriter(channel);
-        writer.append(new WalRecord.Put(b("a"), b("1")));
+        writer.append(new WalRecord.Put(k("a"), b("1")));
 
         channel.close();        // stands in for the disk going away
 
         assertThatExceptionOfType(IOException.class)
-                .isThrownBy(() -> writer.append(new WalRecord.Put(b("b"), b("2"))));
+                .isThrownBy(() -> writer.append(new WalRecord.Put(k("b"), b("2"))));
         assertThat(writer.isStopped()).isTrue();
 
         assertThatExceptionOfType(IllegalStateException.class)
-                .isThrownBy(() -> writer.append(new WalRecord.Put(b("c"), b("3"))))
+                .isThrownBy(() -> writer.append(new WalRecord.Put(k("c"), b("3"))))
                 .withMessageContaining("durability failure");
     }
 
@@ -282,7 +290,7 @@ class WalFileTest {
     void tenThousandRecordsRoundTrip() throws IOException {
         try (WalWriter writer = WalWriter.open(log())) {
             for (int i = 0; i < 10_000; i++) {
-                writer.append(new WalRecord.Put(b("k" + i), b("v" + i)));
+                writer.append(new WalRecord.Put(k("k" + i), b("v" + i)));
             }
         }
 
