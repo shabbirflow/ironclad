@@ -178,9 +178,8 @@ public final class SkipList<K, V> implements Iterable<SkipList.Entry<K, V>> {
      * Inserts the key, or replaces its value if it is already here. Returns the
      * value that was there before, or null if the key is new.
      *
-     * The return value is not decoration: Memtable keeps a running byte total and
-     * cannot know whether to add a whole entry or only the difference in value
-     * sizes without being told what it displaced.
+     * The return value is not decoration: it is how Memtable notices one version of a
+     * key being written twice, which would otherwise lose the first write in silence.
      */
     public V put(K key, V value) {
         Node<K, V>[] predecessors = findPredecessors(key);

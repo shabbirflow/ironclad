@@ -12,6 +12,7 @@ import java.util.Random;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * IN ONE LINE: proves that every version is kept, that a delete is stored rather than
@@ -191,17 +192,22 @@ class MemtableTest {
         assertThat(memtable.sizeInBytes()).isEqualTo(2 * (3 + 5 + Memtable.ENTRY_OVERHEAD_BYTES));
     }
 
-    /** Catches: the same version written twice being charged twice, though it holds one entry. */
+    /** Catches: two writes given one number, the second wiping out the first without an error. */
     @Test
-    void rewritingTheSameVersionOnlyMovesTheTotalByTheDifferenceInValues() {
+    void theSameVersionTwiceIsRefusedAndTheFirstWriteSurvives() {
         Memtable memtable = new Memtable();
-        memtable.put(at("key", 1), b("short"));
+        memtable.put(at("key", 1), b("first"));
         long afterFirst = memtable.sizeInBytes();
 
-        memtable.put(at("key", 1), b("much-longer"));
+        assertThatThrownBy(() -> memtable.put(at("key", 1), b("second")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("key@1");
+        assertThatThrownBy(() -> memtable.delete(at("key", 1)))
+                .isInstanceOf(IllegalStateException.class);
 
-        assertThat(memtable.sizeInBytes()).isEqualTo(afterFirst + "much-longer".length() - "short".length());
-        assertThat(memtable.size()).isEqualTo(1);
+        assertThat(memtable.get(b("key"), 1)).isInstanceOfSatisfying(StoredValue.Value.class,
+                value -> assertThat(value.bytes()).isEqualTo(b("first")));
+        assertThat(memtable.sizeInBytes()).isEqualTo(afterFirst);
     }
 
     /** Catches: deletes counted as free, so a workload of nothing but deletes would never flush. */

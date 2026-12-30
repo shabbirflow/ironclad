@@ -73,17 +73,17 @@ public final class Memtable implements Iterable<SkipList.Entry<VersionedKey, Sto
         store(key, StoredValue.TOMBSTONE);
     }
 
+    /** Adds one entry and counts it, refusing a version of this key that is already here. */
     private void store(VersionedKey key, StoredValue value) {
         StoredValue previous = entries.put(key, value);
-        if (previous == null) {
-            // A new version is a whole new entry: key bytes, value bytes and overhead.
-            sizeInBytes += key.userKey().length + payloadBytes(value) + ENTRY_OVERHEAD_BYTES;
-        } else {
-            // The very same version written again: the entry is already counted, so only
-            // the difference between the two values moves the total. This is why
-            // SkipList.put hands back what it displaced.
-            sizeInBytes += payloadBytes(value) - payloadBytes(previous);
+        if (previous != null) {
+            // Two writes were given one number, which should be impossible. The first was
+            // already promised to its caller, so put it back, then fail loudly.
+            entries.put(key, previous);
+            throw new IllegalStateException("version used twice: " + key);
         }
+        // Every version is a whole entry: key bytes, value bytes and overhead.
+        sizeInBytes += key.userKey().length + payloadBytes(value) + ENTRY_OVERHEAD_BYTES;
     }
 
     /** Switch rather than instanceof, so adding a third case breaks the build. */

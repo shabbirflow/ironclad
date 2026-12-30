@@ -102,13 +102,10 @@ public final class Engine implements Closeable {
     /** Whether a flush may trigger a compaction. Only tests turn this off. */
     private final boolean autoCompact;
 
-    // The number of the newest write. Never reused, even across a restart: two writes with
-    // one number could not be told apart by any reader.
-    //
-    // Java Memory Model: a plain long, so this is correct for one thread only. With two,
-    // both could read 7 and both hand out 8, and nothing would make one thread's update
-    // visible to the other.
-    private long lastVersion;
+    // Numbers every write. A number is never reused, even across a restart: two writes with
+    // one number could not be told apart by any reader. Safe to ask from any thread, unlike
+    // the rest of this class: the log and the memtable still allow one writer at a time.
+    private VersionCounter versions;
 
     // Bumped by every compaction that merges, because it closes and deletes files an open
     // Scan may be reading. Each Scan remembers the value it started with and compares on
@@ -148,7 +145,7 @@ public final class Engine implements Closeable {
         Engine engine = new Engine(directory, flushThresholdBytes, autoCompact, crashHook);
         engine.openExistingTables();
         engine.recovery = WalReader.replay(engine.logPath, engine.memtable);
-        engine.lastVersion = engine.highestVersionOnDisk();
+        engine.versions = new VersionCounter(engine.highestVersionOnDisk());
         // Opened after replay, not before: replay truncates a torn tail, and a
         // writer appending at the same time would be writing past the truncation.
         engine.log = WalWriter.open(engine.logPath);
@@ -237,18 +234,17 @@ public final class Engine implements Closeable {
     }
 
     /**
-     * Stamps a key with the next number. The counter moves BEFORE the write is attempted,
-     * so a write that fails halfway leaves a gap. A gap is harmless; moving it afterwards
+     * Stamps a key with the next number. The number is taken BEFORE the write is attempted,
+     * so a write that fails halfway leaves a gap. A gap is harmless; taking it afterwards
      * could give two different writes the same number.
      */
     private VersionedKey nextVersionOf(byte[] key) {
-        lastVersion++;
-        return new VersionedKey(key, lastVersion);
+        return new VersionedKey(key, versions.next());
     }
 
     /** The number of the newest write. Pass it to get or scan later to read the database as it is now. */
     public long lastVersion() {
-        return lastVersion;
+        return versions.last();
     }
 
     /** The newest version of the key, or null if it is absent or deleted. */
@@ -304,7 +300,7 @@ public final class Engine implements Closeable {
 
     /** Every live key in [from, to) as the database is right now. See the method below. */
     public Scan scan(byte[] from, byte[] to) throws IOException {
-        return scan(from, to, lastVersion);
+        return scan(from, to, versions.last());
     }
 
     /**
@@ -327,7 +323,7 @@ public final class Engine implements Closeable {
         }
         // Capped at the newest write there is. Otherwise a scan "as of LATEST" would let in
         // writes made after it began, and would not be frozen at all.
-        return new Scan(this, new MergingCursor(sources), to, Math.min(asOf, lastVersion));
+        return new Scan(this, new MergingCursor(sources), to, Math.min(asOf, versions.last()));
     }
 
     /** Package-private: only Scan needs it, to notice its files being deleted under it. */

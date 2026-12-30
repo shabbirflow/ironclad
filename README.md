@@ -81,7 +81,7 @@ have made every file on disk unreadable.
   stdout. The `echo` workload passes, which is what proves Java, Gradle, WSL and
   Maelstrom work together before Raft depends on it.
 
-205 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
+207 tests, run on every push. Several of them have been mutation-checked by deliberately breaking the code to confirm the
 tests notice.
 
 ## The file formats
@@ -136,7 +136,7 @@ format — an SSTable is immutable, so a delete has nowhere to go but a newer fi
 ## Running it
 
 ```bash
-./gradlew test          # 205 tests
+./gradlew test          # 207 tests
 ./gradlew test --tests '*CrashTest*' -Pkills=100   # a longer crash run
 ./gradlew jmh           # benchmarks: -Pbench=<regex> to narrow the run
 ./gradlew installDist   # builds build/install/ironclad/bin/ironclad
